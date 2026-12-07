@@ -1,0 +1,19 @@
+# Build output
+dist/
+publish/
+**/bin/
+**/obj/
+TestResults/
+
+# OS / editor cruft
+.DS_Store
+*.user
+.vs/
+.idea/
+
+# Local tooling
+.claude/
+
+# Never commit secrets
+secrets.json
+*.env

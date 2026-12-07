@@ -1,0 +1,31 @@
+
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Jellyfin.Plugin.KeycloakSync", "Jellyfin.Plugin.KeycloakSync\Jellyfin.Plugin.KeycloakSync.csproj", "{145806EE-1EC0-4C93-9080-AFE9750A9CEC}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Jellyfin.Plugin.KeycloakSync.Tests", "Jellyfin.Plugin.KeycloakSync.Tests\Jellyfin.Plugin.KeycloakSync.Tests.csproj", "{7F5D1D48-6B4E-4287-B59D-952F7B0E4412}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{145806EE-1EC0-4C93-9080-AFE9750A9CEC}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{145806EE-1EC0-4C93-9080-AFE9750A9CEC}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{145806EE-1EC0-4C93-9080-AFE9750A9CEC}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{145806EE-1EC0-4C93-9080-AFE9750A9CEC}.Release|Any CPU.Build.0 = Release|Any CPU
+		{7F5D1D48-6B4E-4287-B59D-952F7B0E4412}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7F5D1D48-6B4E-4287-B59D-952F7B0E4412}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7F5D1D48-6B4E-4287-B59D-952F7B0E4412}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7F5D1D48-6B4E-4287-B59D-952F7B0E4412}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {B5C37B41-3331-4C4A-8894-8F6C92C4790F}
+	EndGlobalSection
+EndGlobal

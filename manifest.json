@@ -1,0 +1,21 @@
+[
+    {
+        "guid": "969647d3-d729-49cb-910a-2d2918bf6238",
+        "name": "Keycloak Sync",
+        "description": "Authenticates Jellyfin users against Keycloak with a normal username and password, so TV, mobile, desktop and web clients all keep working. Keeps Jellyfin (and optionally Seerr) in step with Keycloak: removing the jellyfin-user role disables the account without unpairing devices, and deletions go through a grace period, two observations and a circuit breaker. Starts in Shadow Mode, ships a one-file Keycloak Partial Import, a health check matrix, a dry-run simulator and a one-click revert to local passwords.",
+        "overview": "Sign in to Jellyfin with Keycloak accounts on every client, with safe Keycloak to Jellyfin and Seerr sync.",
+        "owner": "Franciskid",
+        "category": "Authentication",
+        "imageUrl": "",
+        "versions": [
+            {
+                "version": "1.0.0.0",
+                "changelog": "For Jellyfin 12.\n\nFirst release: Keycloak sign-in for every Jellyfin client, read-only Keycloak sync with Shadow Mode, health check matrix, dry-run simulator, Seerr access sync, and revert-all-to-local-auth.",
+                "targetAbi": "12.0.0.0",
+                "sourceUrl": "https://github.com/Franciskid/jellyfin-plugin-keycloak-sync/releases/download/v1.0.0.0/keycloak-sync_1.0.0.0.zip",
+                "checksum": "d0f01331b0691a9e0ad88a8dd4dd91ad",
+                "timestamp": "2026-12-06T00:00:00Z"
+            }
+        ]
+    }
+]

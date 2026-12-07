@@ -1,0 +1,467 @@
+using Jellyfin.Data;
+using Jellyfin.Data.Queries;
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Entities.Security;
+using Jellyfin.Database.Implementations.Enums;
+using Jellyfin.Plugin.KeycloakSync.Auth;
+using Jellyfin.Plugin.KeycloakSync.Keycloak;
+using Jellyfin.Plugin.KeycloakSync.Lifecycle;
+using Jellyfin.Plugin.KeycloakSync.Models;
+using Jellyfin.Plugin.KeycloakSync.Seerr;
+using Jellyfin.Plugin.KeycloakSync.Storage;
+using MediaBrowser.Controller.Devices;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Session;
+using MediaBrowser.Model.Querying;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Xunit;
+
+namespace Jellyfin.Plugin.KeycloakSync.Tests;
+
+/// <summary>
+/// Locked user mutations against a fake "database" that behaves like Jellyfin's: <c>GetUserById</c>
+/// returns a fresh copy, <c>UpdateUserAsync</c> writes every column of the given entity, and
+/// <c>ChangePassword</c> rewrites the stored hash on its own copy.
+/// </summary>
+[Collection("PluginConfig")]
+public sealed class UserMutationServiceTests : IDisposable
+{
+    private const string OldLocalHash = "$PBKDF2-SHA512$iterations=210000$OLD$PRE-MIGRATION-HASH";
+    private const string RotatedHash = "$PBKDF2-SHA512$iterations=210000$NEW$ROTATED-BY-JELLYFIN";
+
+    private readonly PluginConfigFixture _pluginFixture;
+    private readonly TempPluginPaths _temp = new();
+    private readonly FakeTimeProvider _time = new();
+    private readonly string _programData;
+    private readonly KeycloakSyncPaths _paths;
+    private readonly Dictionary<Guid, User> _db = new();
+    private readonly List<(string Op, Guid Id, string? Password, string AuthProvider, bool Disabled)> _writes = new();
+    private readonly Mock<IUserManager> _users = new();
+    private readonly PerUserLockRegistry _locks = new();
+    private readonly LinkStore _links;
+    private readonly SyncStateStore _state;
+    private readonly AuditLogStore _audit;
+    private StubHttpMessageHandler? _seerrHandler;
+
+    public UserMutationServiceTests(PluginConfigFixture pluginFixture)
+    {
+        _pluginFixture = pluginFixture;
+        _pluginFixture.Configure(c =>
+        {
+            c.KeycloakPublicUrl = "https://auth.example.com";
+            c.Realm = "media";
+            c.ShadowMode = false;
+            c.EnableInboundSync = true;
+        });
+        _programData = Path.Combine(_temp.RootDirectory, "program-data");
+        Directory.CreateDirectory(_programData);
+        _paths = new KeycloakSyncPaths(_temp.DataDirectory, _temp.PluginConfigurationsPath, _programData);
+        _links = new LinkStore(_paths, NullLogger<LinkStore>.Instance);
+        _state = new SyncStateStore(_paths, NullLogger<SyncStateStore>.Instance);
+        _audit = new AuditLogStore(_paths, NullLogger<AuditLogStore>.Instance);
+
+        _users.Setup(u => u.GetUsers()).Returns(() => _db.Values.Select(Copy).ToList());
+        _users.Setup(u => u.GetUserById(It.IsAny<Guid>())).Returns((Guid id) => _db.TryGetValue(id, out var row) ? Copy(row) : null);
+        _users.Setup(u => u.UpdateUserAsync(It.IsAny<User>())).Returns((User u) =>
+        {
+            _db[u.Id] = Copy(u);
+            Record("update", u);
+            return Task.CompletedTask;
+        });
+        _users.Setup(u => u.ChangePassword(It.IsAny<Guid>(), It.IsAny<string>())).Returns((Guid id, string _) =>
+        {
+            _db[id].Password = RotatedHash;
+            Record("change-password", _db[id]);
+            return Task.CompletedTask;
+        });
+        _users.Setup(u => u.GetAuthenticationProviders()).Returns(Array.Empty<MediaBrowser.Model.Dto.NameIdPair>());
+        _users.Setup(u => u.GetPasswordResetProviders()).Returns(Array.Empty<MediaBrowser.Model.Dto.NameIdPair>());
+    }
+
+    [Fact]
+    public async Task Revert_RefetchesAfterChangePassword_AndNeverWritesTheStalePasswordBack()
+    {
+        Seed(UserFactory.Create("admin", keycloakProvider: false, isAdmin: true));
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: true), OldLocalHash);
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = alice.Id, KeycloakSub = "sub-alice", KeycloakUsername = "alice" }, CancellationToken.None);
+        var mutations = Build();
+
+        var result = await mutations.SwitchProviderAsync(alice.Id, toKeycloak: false, CancellationToken.None);
+
+        Assert.True(result.Success, result.Message);
+        var row = _db[alice.Id];
+        Assert.Equal(RotatedHash, row.Password);
+        Assert.False(row.HasPermission(PermissionKind.IsDisabled));
+        Assert.Equal(UserMutationService.DefaultAuthenticationProviderId, row.AuthenticationProviderId);
+
+        // Every write after Jellyfin rotated the hash carries the rotated hash (the entity was re-read).
+        var rotatedAt = _writes.FindIndex(w => w.Op == "change-password");
+        Assert.True(rotatedAt > 0);
+        Assert.All(_writes.Skip(rotatedAt), w => Assert.Equal(RotatedHash, w.Password));
+        Assert.Contains(_writes.Skip(rotatedAt + 1), w => w.Op == "update" && !w.Disabled);
+        AssertOldHashNeverLiveOnTheDefaultProvider();
+        Assert.False(_links.GetByJellyfinUserId(alice.Id)!.RevertPending);
+    }
+
+    [Fact]
+    public async Task Revert_OfTheLastEnabledUser_ScramblesTheOldHashInTheSameWriteAsTheProviderSwitch()
+    {
+        // The only other user is disabled, so alice cannot be disabled during the revert.
+        Seed(UserFactory.Create("admin", keycloakProvider: false, isAdmin: true, isDisabled: true));
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: true), OldLocalHash);
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = alice.Id, KeycloakSub = "sub-alice", KeycloakUsername = "alice" }, CancellationToken.None);
+
+        var result = await Build().UnlinkAsync(alice.Id, CancellationToken.None);
+
+        Assert.True(result.Success, result.Message);
+        Assert.DoesNotContain(_writes, w => w.Disabled); // never disabled: it is the last enabled user
+        var switchWrite = _writes.First(w => w.AuthProvider == UserMutationService.DefaultAuthenticationProviderId);
+        Assert.NotEqual(OldLocalHash, switchWrite.Password);
+        Assert.StartsWith("$PBKDF2-SHA512$", switchWrite.Password, StringComparison.Ordinal);
+        Assert.Equal(RotatedHash, _db[alice.Id].Password);
+        AssertOldHashNeverLiveOnTheDefaultProvider();
+    }
+
+    [Fact]
+    public async Task Link_InvalidatesResetPinsBeforeTheSwitch_AndRefusesWhenCleanupFails()
+    {
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: false));
+        var bob = Seed(UserFactory.Create("bob", keycloakProvider: false));
+        var alicePin = Path.Combine(_programData, "passwordreset" + Guid.NewGuid().ToString("N") + ".json");
+        await File.WriteAllTextAsync(alicePin, "{\"UserName\":\"alice\",\"Pin\":\"1234\"}");
+        var pinGoneAtSwitch = false;
+        _users.Setup(u => u.UpdateUserAsync(It.IsAny<User>())).Returns((User u) =>
+        {
+            if (u.Id == alice.Id && u.AuthenticationProviderId == KeycloakAuthenticationProvider.ProviderId)
+            {
+                pinGoneAtSwitch = !File.Exists(alicePin);
+            }
+
+            _db[u.Id] = Copy(u);
+            return Task.CompletedTask;
+        });
+        var mutations = Build();
+
+        var linked = await mutations.LinkAsync(alice.Id, new KeycloakUser { Id = "sub-alice", Username = "alice", Enabled = true }, false, null, CancellationToken.None);
+        Assert.True(linked.Success, linked.Message);
+        Assert.True(pinGoneAtSwitch);
+
+        // An unreadable PIN file: the switch is refused, nothing changes and no link is written.
+        await File.WriteAllTextAsync(Path.Combine(_programData, "passwordreset-corrupt.json"), "not json");
+        var refused = await mutations.LinkAsync(bob.Id, new KeycloakUser { Id = "sub-bob", Username = "bob", Enabled = true }, false, null, CancellationToken.None);
+        Assert.False(refused.Success);
+        Assert.Contains("PIN", refused.Message, StringComparison.Ordinal);
+        Assert.Equal(UserMutationService.DefaultAuthenticationProviderId, _db[bob.Id].AuthenticationProviderId);
+        Assert.Null(_links.GetByJellyfinUserId(bob.Id));
+    }
+
+    [Fact]
+    public async Task CreateLockedUser_IsDisabledWithAnUnusableHashInItsFirstWrite_AndReturnsTheFreshEntity()
+    {
+        _users.Setup(u => u.CreateUserAsync(It.IsAny<string>())).Returns((string name) =>
+        {
+            // Jellyfin creates users enabled and password-less.
+            var created = UserFactory.Create(name, keycloakProvider: false);
+            created.Password = null;
+            _db[created.Id] = Copy(created);
+            return Task.FromResult(created);
+        });
+
+        var user = await Build().CreateLockedUserAsync("newbie");
+
+        var first = _writes.First();
+        Assert.Equal("update", first.Op);
+        Assert.True(first.Disabled);
+        Assert.False(string.IsNullOrEmpty(first.Password));
+        Assert.Equal("change-password", _writes[1].Op);
+        Assert.Equal(RotatedHash, user.Password);
+        Assert.True(user.HasPermission(PermissionKind.IsDisabled));
+    }
+
+    [Fact]
+    public async Task LockedApply_RefusesAStalePlan_WhenARelinkOrRevertLandsBetweenPlanningAndTheLock()
+    {
+        Seed(UserFactory.Create("admin", keycloakProvider: false, isAdmin: true));
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: true));
+        var bob = Seed(UserFactory.Create("bob", keycloakProvider: true));
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = alice.Id, KeycloakSub = "sub-alice", KeycloakUsername = "alice" }, CancellationToken.None);
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = bob.Id, KeycloakSub = "sub-bob", KeycloakUsername = "bob" }, CancellationToken.None);
+        var mutations = Build();
+
+        // Planned against the current revisions.
+        var aliceExpected = new MutationExpectation("sub-alice", _links.GetByJellyfinUserId(alice.Id)!.Revision);
+        var bobExpected = new MutationExpectation("sub-bob", _links.GetByJellyfinUserId(bob.Id)!.Revision);
+
+        // Alice: a relink to another Keycloak user happens while the apply waits for the user lock.
+        var held = await _locks.AcquireAsync(alice.Id, CancellationToken.None);
+        var pending = mutations.DisableAsync(alice.Id, "role removed", aliceExpected, CancellationToken.None);
+        await Task.Delay(50);
+        Assert.False(pending.IsCompleted);
+        await _links.RemoveAsync(alice.Id, CancellationToken.None);
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = alice.Id, KeycloakSub = "sub-someone-else", KeycloakUsername = "alice" }, CancellationToken.None);
+        held.Dispose();
+
+        var aliceOutcome = await pending;
+        Assert.False(aliceOutcome.Success);
+        Assert.True(aliceOutcome.Stale);
+        Assert.False(_db[alice.Id].HasPermission(PermissionKind.IsDisabled));
+
+        // Bob: a revert to local sign-in (new revision, other provider) before the locked delete.
+        await mutations.SwitchProviderAsync(bob.Id, toKeycloak: false, CancellationToken.None);
+        _writes.Clear();
+        var bobOutcome = await mutations.DeleteAsync(bob.Id, "confirmed deletion", false, bobExpected, CancellationToken.None);
+        Assert.True(bobOutcome.Stale);
+        Assert.True(_db.ContainsKey(bob.Id));
+        Assert.Empty(_writes);
+        _users.Verify(u => u.DeleteUserAsync(It.IsAny<Guid>()), Times.Never);
+
+        // An administrator promotion is refused under the lock too.
+        var carol = Seed(UserFactory.Create("carol", keycloakProvider: true));
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = carol.Id, KeycloakSub = "sub-carol", KeycloakUsername = "carol" }, CancellationToken.None);
+        var carolExpected = new MutationExpectation("sub-carol", _links.GetByJellyfinUserId(carol.Id)!.Revision);
+        _db[carol.Id].SetPermission(PermissionKind.IsAdministrator, true);
+        Assert.True((await mutations.DisableAsync(carol.Id, "role removed", carolExpected, CancellationToken.None)).Stale);
+
+        // A plan that is still current applies normally.
+        var dave = Seed(UserFactory.Create("dave", keycloakProvider: true));
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = dave.Id, KeycloakSub = "sub-dave", KeycloakUsername = "dave" }, CancellationToken.None);
+        var daveExpected = new MutationExpectation("sub-dave", _links.GetByJellyfinUserId(dave.Id)!.Revision);
+        Assert.True((await mutations.DisableAsync(dave.Id, "role removed", daveExpected, CancellationToken.None)).Success);
+        Assert.True(_db[dave.Id].HasPermission(PermissionKind.IsDisabled));
+    }
+
+    [Fact]
+    public async Task Delete_PersistsTheSeerrCleanupIntentBeforeTheJellyfinDelete()
+    {
+        _pluginFixture.Configure(c =>
+        {
+            c.KeycloakPublicUrl = "https://auth.example.com";
+            c.Realm = "media";
+            c.ShadowMode = false;
+            c.EnableInboundSync = true;
+            c.EnableSeerrSync = true;
+            c.SeerrUrl = "http://seerr:5055";
+        });
+        Seed(UserFactory.Create("admin", keycloakProvider: false, isAdmin: true));
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: true, isDisabled: true));
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = alice.Id, KeycloakSub = "sub-alice", KeycloakUsername = "alice", SeerrUserId = 7 }, CancellationToken.None);
+        var intentPersistedFirst = false;
+        _users.Setup(u => u.DeleteUserAsync(alice.Id)).Returns(async () =>
+        {
+            intentPersistedFirst = (await _state.GetSnapshotAsync(CancellationToken.None)).PendingSeerrCleanups.Any(p => p.JellyfinUserId == alice.Id && p.SeerrUserId == 7);
+            _db.Remove(alice.Id);
+        });
+
+        var outcome = await Build(seerr: true).DeleteAsync(alice.Id, "confirmed deletion", true, CancellationToken.None);
+
+        Assert.True(outcome.Success, outcome.Message);
+        Assert.True(intentPersistedFirst);
+
+        // Seerr is down: the intent stays queued (one failed attempt) for a later, breaker-gated retry.
+        Assert.True(_seerrHandler!.RequestCount > 0);
+        var pending = Assert.Single((await _state.GetSnapshotAsync(CancellationToken.None)).PendingSeerrCleanups);
+        Assert.Equal(1, pending.Attempts);
+    }
+
+    [Fact]
+    public async Task RetryPendingSeerrCleanups_DoesNothingInShadowMode()
+    {
+        _pluginFixture.Configure(c =>
+        {
+            c.ShadowMode = true;
+            c.EnableSeerrSync = true;
+            c.SeerrUrl = "http://seerr:5055";
+        });
+        await _state.UpdateAsync(s => s.PendingSeerrCleanups.Add(new PendingSeerrCleanup { JellyfinUserId = Guid.NewGuid(), Username = "gone" }), CancellationToken.None);
+
+        var done = await Build(seerr: true).RetryPendingSeerrCleanupsAsync(null, CancellationToken.None);
+
+        Assert.Empty(done);
+        Assert.Equal(0, _seerrHandler!.RequestCount);
+    }
+
+    [Fact]
+    public async Task Delete_IsRefusedWithoutADurableSeerrIntent_AndAStalePendingCleanupNeverDeletesALiveUsersSeerrAccount()
+    {
+        ConfigureSeerr();
+        Seed(UserFactory.Create("admin", keycloakProvider: false, isAdmin: true));
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: true, isDisabled: true));
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = alice.Id, KeycloakSub = "sub-alice", KeycloakUsername = "alice", SeerrUserId = 7 }, CancellationToken.None);
+
+        // (a) sync-state.json is unreadable: the intent cannot be persisted, so the Jellyfin user is NOT deleted.
+        var corruptPaths = new KeycloakSyncPaths(Path.Combine(_temp.RootDirectory, "corrupt-data"), _temp.PluginConfigurationsPath, _programData);
+        Directory.CreateDirectory(Path.GetDirectoryName(corruptPaths.SyncStateFile)!);
+        await File.WriteAllTextAsync(corruptPaths.SyncStateFile, "{ not json");
+        var corruptState = new SyncStateStore(corruptPaths, NullLogger<SyncStateStore>.Instance);
+        Assert.NotNull(corruptState.LoadError);
+
+        var refused = await Build(seerr: true, state: corruptState).DeleteAsync(alice.Id, "confirmed deletion", true, CancellationToken.None);
+
+        Assert.False(refused.Success);
+        Assert.Contains("Seerr cleanup intent", refused.Message, StringComparison.Ordinal);
+        _users.Verify(u => u.DeleteUserAsync(It.IsAny<Guid>()), Times.Never);
+        Assert.True(_db.ContainsKey(alice.Id));
+        Assert.NotNull(_links.GetByJellyfinUserId(alice.Id));
+        Assert.Equal(0, _seerrHandler!.RequestCount);
+
+        // (b) A pending cleanup whose Jellyfin delete never ran (the user still exists): Seerr is never
+        // called, the stale intent is dropped and the refusal is audited.
+        await _state.UpdateAsync(s => s.PendingSeerrCleanups.Add(new PendingSeerrCleanup { JellyfinUserId = alice.Id, SeerrUserId = 7, Username = "alice", QueuedUtc = DateTime.UtcNow }), CancellationToken.None);
+
+        var done = await Build(seerr: true).RetryPendingSeerrCleanupsAsync(null, CancellationToken.None);
+
+        Assert.Empty(done);
+        Assert.Equal(0, _seerrHandler!.RequestCount);
+        Assert.Empty((await _state.GetSnapshotAsync(CancellationToken.None)).PendingSeerrCleanups);
+        Assert.True(_db.ContainsKey(alice.Id));
+        using (var flushCts = new CancellationTokenSource())
+        {
+            flushCts.Cancel();
+            await _audit.RunWriterAsync(flushCts.Token);
+        }
+
+        var audit = await _audit.ReadRecentAsync(50, null, CancellationToken.None);
+        Assert.Contains(audit, e => e.Event == "seerr.cleanup_refused");
+    }
+
+    [Fact]
+    public async Task DirectSeerrDelete_RevalidatesUnderTheLock_AndARelinkOrRevertRefusesItWithoutCallingSeerr()
+    {
+        ConfigureSeerr();
+        Seed(UserFactory.Create("admin", keycloakProvider: false, isAdmin: true));
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: true));
+        var bob = Seed(UserFactory.Create("bob", keycloakProvider: true));
+        var carol = Seed(UserFactory.Create("carol", keycloakProvider: true));
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = alice.Id, KeycloakSub = "sub-alice", KeycloakUsername = "alice", SeerrUserId = 7 }, CancellationToken.None);
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = bob.Id, KeycloakSub = "sub-bob", KeycloakUsername = "bob", SeerrUserId = 8 }, CancellationToken.None);
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = carol.Id, KeycloakSub = "sub-carol", KeycloakUsername = "carol", SeerrUserId = 9 }, CancellationToken.None);
+        var mutations = Build(seerr: true);
+        var aliceExpected = new MutationExpectation("sub-alice", _links.GetByJellyfinUserId(alice.Id)!.Revision);
+        var bobExpected = new MutationExpectation("sub-bob", _links.GetByJellyfinUserId(bob.Id)!.Revision);
+        var carolExpected = new MutationExpectation("sub-carol", _links.GetByJellyfinUserId(carol.Id)!.Revision);
+
+        // Alice: relinked to another Keycloak user while the delete waits for the user lock.
+        var held = await _locks.AcquireAsync(alice.Id, CancellationToken.None);
+        var pending = mutations.DeleteSeerrUserAsync(alice.Id, "Seerr role removed", aliceExpected, CancellationToken.None);
+        await Task.Delay(50);
+        Assert.False(pending.IsCompleted);
+        await _links.RemoveAsync(alice.Id, CancellationToken.None);
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = alice.Id, KeycloakSub = "sub-someone-else", KeycloakUsername = "alice", SeerrUserId = 7 }, CancellationToken.None);
+        held.Dispose();
+
+        var aliceOutcome = await pending;
+        Assert.True(aliceOutcome.Stale, aliceOutcome.Message);
+        Assert.Equal(0, _seerrHandler!.RequestCount);
+
+        // Bob: reverted to local sign-in between planning and execution.
+        Assert.True((await mutations.SwitchProviderAsync(bob.Id, toKeycloak: false, CancellationToken.None)).Success);
+        var bobOutcome = await mutations.DeleteSeerrUserAsync(bob.Id, "Seerr role removed", bobExpected, CancellationToken.None);
+        Assert.True(bobOutcome.Stale, bobOutcome.Message);
+        Assert.Equal(0, _seerrHandler!.RequestCount);
+
+        // Carol: still current, so Seerr is actually contacted (it is down here, so the call fails).
+        await Assert.ThrowsAnyAsync<Exception>(() => mutations.DeleteSeerrUserAsync(carol.Id, "Seerr role removed", carolExpected, CancellationToken.None));
+        Assert.True(_seerrHandler!.RequestCount > 0);
+    }
+
+    [Fact]
+    public async Task Revert_AnUnreadablePinFile_BlocksTheRevertBeforeAnyProviderSwitchOrUserWrite()
+    {
+        Seed(UserFactory.Create("admin", keycloakProvider: false, isAdmin: true));
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: true), OldLocalHash);
+        await _links.AddAsync(new LinkRecord { JellyfinUserId = alice.Id, KeycloakSub = "sub-alice", KeycloakUsername = "alice" }, CancellationToken.None);
+        var revision = _links.GetByJellyfinUserId(alice.Id)!.Revision;
+        await File.WriteAllTextAsync(Path.Combine(_programData, "passwordreset-corrupt.json"), "not json");
+        var mutations = Build();
+
+        var switched = await mutations.SwitchProviderAsync(alice.Id, toKeycloak: false, CancellationToken.None);
+        Assert.False(switched.Success);
+        Assert.Contains("PIN", switched.Message, StringComparison.Ordinal);
+
+        var unlinked = await mutations.UnlinkAsync(alice.Id, CancellationToken.None);
+        Assert.False(unlinked.Success);
+        Assert.Contains("PIN", unlinked.Message, StringComparison.Ordinal);
+
+        var all = await mutations.RevertAllToLocalAsync(CancellationToken.None);
+        Assert.Empty(all.Reverted);
+        Assert.Contains(all.Failed, f => f.Contains("alice", StringComparison.Ordinal) && f.Contains("PIN", StringComparison.Ordinal));
+
+        // Nothing was written: same provider, same hash, still enabled, link untouched.
+        Assert.Empty(_writes);
+        _users.Verify(u => u.ChangePassword(It.IsAny<Guid>(), It.IsAny<string>()), Times.Never);
+        var row = _db[alice.Id];
+        Assert.Equal(KeycloakAuthenticationProvider.ProviderId, row.AuthenticationProviderId);
+        Assert.Equal(KeycloakPasswordResetProvider.ProviderId, row.PasswordResetProviderId);
+        Assert.Equal(OldLocalHash, row.Password);
+        Assert.False(row.HasPermission(PermissionKind.IsDisabled));
+        var link = _links.GetByJellyfinUserId(alice.Id)!;
+        Assert.Equal(revision, link.Revision);
+        Assert.False(link.RevertPending);
+        Assert.False(link.InboundSuspended);
+    }
+
+    public void Dispose()
+    {
+        _pluginFixture.Reset();
+        _temp.Dispose();
+    }
+
+    private void ConfigureSeerr() => _pluginFixture.Configure(c =>
+    {
+        c.KeycloakPublicUrl = "https://auth.example.com";
+        c.Realm = "media";
+        c.ShadowMode = false;
+        c.EnableInboundSync = true;
+        c.EnableSeerrSync = true;
+        c.SeerrUrl = "http://seerr:5055";
+    });
+
+    private static User Copy(User source)
+    {
+        var copy = new User(source.Username, source.AuthenticationProviderId, source.PasswordResetProviderId)
+        {
+            Id = source.Id,
+            Password = source.Password
+        };
+        copy.SetPermission(PermissionKind.IsAdministrator, source.HasPermission(PermissionKind.IsAdministrator));
+        copy.SetPermission(PermissionKind.IsDisabled, source.HasPermission(PermissionKind.IsDisabled));
+        return copy;
+    }
+
+    private User Seed(User user, string? password = OldLocalHash)
+    {
+        user.Password = password;
+        _db[user.Id] = Copy(user);
+        return user;
+    }
+
+    private void Record(string op, User u)
+        => _writes.Add((op, u.Id, u.Password, u.AuthenticationProviderId, u.HasPermission(PermissionKind.IsDisabled)));
+
+    private void AssertOldHashNeverLiveOnTheDefaultProvider()
+        => Assert.DoesNotContain(_writes, w => w.Password == OldLocalHash && w.AuthProvider == UserMutationService.DefaultAuthenticationProviderId && !w.Disabled);
+
+    private UserMutationService Build(bool seerr = false, SyncStateStore? state = null)
+    {
+        _seerrHandler = new StubHttpMessageHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable));
+        var secrets = new SecretStore(_paths, NullLogger<SecretStore>.Instance, name => seerr && name == "JELLYFIN_KEYCLOAK_SEERR_API_KEY" ? "seerr-key" : null);
+        var seerrClient = new SeerrSyncClient(new SingleClientFactory(_seerrHandler), secrets, NullLogger<SeerrSyncClient>.Instance);
+        var sessions = new Mock<ISessionManager>();
+        sessions.SetupGet(s => s.Sessions).Returns(Array.Empty<SessionInfo>());
+        var devices = new Mock<IDeviceManager>();
+        devices.Setup(d => d.GetDevices(It.IsAny<DeviceQuery>())).Returns(new QueryResult<Device>(Array.Empty<Device>()));
+        return new UserMutationService(
+            _users.Object,
+            sessions.Object,
+            devices.Object,
+            _links,
+            _locks,
+            new SyncSuppressionRegistry(_time),
+            _audit,
+            seerrClient,
+            state ?? _state,
+            _paths,
+            NullLogger<UserMutationService>.Instance);
+    }
+}

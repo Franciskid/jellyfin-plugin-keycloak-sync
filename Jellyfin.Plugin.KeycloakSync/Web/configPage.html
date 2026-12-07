@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Keycloak Sync</title>
+</head>
+<body>
+<div id="KeycloakSyncConfigPage" data-role="page" class="page type-interior pluginConfigurationPage"
+     data-require="emby-input,emby-button,emby-select,emby-checkbox"
+     data-controller="__plugin/keycloak-sync-config.js">
+    <!-- Jellyfin keeps only this element when it loads the page, so the styles live in here. -->
+    <style>
+        #KeycloakSyncConfigPage .ks-tabs { display: flex; gap: .25rem; flex-wrap: wrap; margin: .5rem 0 1.25rem; border-bottom: 1px solid rgba(127,127,127,.25); }
+        #KeycloakSyncConfigPage .ks-tab { background: none; border: 0; border-bottom: 3px solid transparent; color: inherit; padding: .6rem 1rem; cursor: pointer; font: inherit; opacity: .75; }
+        #KeycloakSyncConfigPage .ks-tab[aria-selected="true"] { border-bottom-color: #00a4dc; opacity: 1; font-weight: 600; }
+        #KeycloakSyncConfigPage .ks-panel[hidden] { display: none; }
+        #KeycloakSyncConfigPage .ks-section { margin-bottom: 1.5rem; padding-bottom: 1rem; border-bottom: 1px solid rgba(127,127,127,.18); }
+        #KeycloakSyncConfigPage .ks-section h3 { margin: 0 0 .75rem; }
+        #KeycloakSyncConfigPage .ks-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 0 1.25rem; }
+        #KeycloakSyncConfigPage .ks-actions { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin-top: .5rem; }
+        #KeycloakSyncConfigPage .ks-actions .emby-button, #KeycloakSyncConfigPage .ks-actions button { margin: 0; }
+        #KeycloakSyncConfigPage .ks-muted { opacity: .7; }
+        #KeycloakSyncConfigPage .ks-small { font-size: .85em; }
+        #KeycloakSyncConfigPage .ks-banner { padding: .75rem 1rem; border-radius: .4rem; margin-bottom: 1rem; border: 1px solid; }
+        #KeycloakSyncConfigPage .ks-banner.info { background: rgba(0,164,220,.1); border-color: rgba(0,164,220,.5); }
+        #KeycloakSyncConfigPage .ks-banner.warn { background: rgba(255,170,0,.12); border-color: rgba(255,170,0,.6); }
+        #KeycloakSyncConfigPage .ks-banner.crit { background: rgba(220,50,50,.12); border-color: rgba(220,50,50,.6); }
+        #KeycloakSyncConfigPage .ks-chip { display: inline-block; padding: .1rem .5rem; border-radius: 1rem; font-size: .8em; font-weight: 600; white-space: nowrap; }
+        #KeycloakSyncConfigPage .ks-chip.pass, #KeycloakSyncConfigPage .ks-chip.ok { background: rgba(60,180,90,.2); color: #3cb45a; }
+        #KeycloakSyncConfigPage .ks-chip.warn { background: rgba(255,170,0,.2); color: #e09600; }
+        #KeycloakSyncConfigPage .ks-chip.fail, #KeycloakSyncConfigPage .ks-chip.bad { background: rgba(220,50,50,.2); color: #e05050; }
+        #KeycloakSyncConfigPage .ks-chip.skip, #KeycloakSyncConfigPage .ks-chip.info, #KeycloakSyncConfigPage .ks-chip.neutral { background: rgba(127,127,127,.2); }
+        #KeycloakSyncConfigPage .ks-table-wrap { overflow-x: auto; }
+        #KeycloakSyncConfigPage .ks-table { width: 100%; border-collapse: collapse; }
+        #KeycloakSyncConfigPage .ks-table th, #KeycloakSyncConfigPage .ks-table td { text-align: left; padding: .45rem .5rem; border-bottom: 1px solid rgba(127,127,127,.18); vertical-align: top; }
+        #KeycloakSyncConfigPage .ks-table th { font-weight: 600; white-space: nowrap; }
+        #KeycloakSyncConfigPage .ks-table td.ks-nowrap { white-space: nowrap; }
+        #KeycloakSyncConfigPage .ks-link-btn { background: none; border: 0; color: #00a4dc; cursor: pointer; padding: 0 .35rem 0 0; font: inherit; }
+        #KeycloakSyncConfigPage .ks-link-btn.danger { color: #e05050; }
+        #KeycloakSyncConfigPage pre.ks-pre { white-space: pre-wrap; word-break: break-word; background: rgba(127,127,127,.12); padding: .5rem; border-radius: .3rem; font-size: .85em; margin: .35rem 0 0; }
+        #KeycloakSyncConfigPage .ks-secret-row { display: grid; grid-template-columns: minmax(12rem, 1fr) minmax(10rem, 2fr) auto; gap: .75rem; align-items: center; padding: .4rem 0; border-bottom: 1px solid rgba(127,127,127,.12); }
+        #KeycloakSyncConfigPage .ks-secret-row input { width: 100%; box-sizing: border-box; }
+        #KeycloakSyncConfigPage .ks-modal { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center; justify-content: center; z-index: 1100; padding: 1rem; }
+        #KeycloakSyncConfigPage .ks-modal[hidden] { display: none; }
+        #KeycloakSyncConfigPage .ks-modal-box { background: var(--theme-body-background, #202020); color: inherit; border-radius: .5rem; padding: 1.25rem; width: min(40rem, 100%); max-height: 90vh; overflow: auto; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
+        #KeycloakSyncConfigPage .ks-modal-box h3 { margin-top: 0; }
+        #KeycloakSyncConfigPage .ks-toast { position: fixed; bottom: 1.5rem; right: 1.5rem; max-width: 28rem; padding: .75rem 1rem; border-radius: .4rem; background: #333; color: #fff; z-index: 1200; box-shadow: 0 4px 20px rgba(0,0,0,.4); }
+        #KeycloakSyncConfigPage .ks-toast.error { background: #a33; }
+        #KeycloakSyncConfigPage .ks-toast[hidden] { display: none; }
+        #KeycloakSyncConfigPage .ks-text-input { width: 100%; box-sizing: border-box; padding: .5rem; border-radius: .25rem; border: 1px solid rgba(127,127,127,.4); background: rgba(127,127,127,.1); color: inherit; font: inherit; }
+        @media (max-width: 40rem) {
+            #KeycloakSyncConfigPage .ks-secret-row { grid-template-columns: 1fr; }
+        }
+    </style>
+
+    <div data-role="content">
+        <div class="content-primary">
+            <h2 class="sectionTitle">Keycloak Sync</h2>
+            <p class="ks-muted">Sign in with Keycloak accounts on every Jellyfin client. Administrators always keep local sign-in.</p>
+            <div id="ksStatusBanner"></div>
+
+            <div class="ks-tabs" role="tablist">
+                <button type="button" class="ks-tab" role="tab" data-tab="setup" aria-selected="true">1 · Setup</button>
+                <button type="button" class="ks-tab" role="tab" data-tab="diagnostics" aria-selected="false">2 · Diagnostics</button>
+                <button type="button" class="ks-tab" role="tab" data-tab="users" aria-selected="false">3 · Users &amp; Sync</button>
+            </div>
+
+            <!-- ============================== TAB 1: SETUP ============================== -->
+            <div class="ks-panel" data-panel="setup">
+                <form id="ksConfigForm">
+                    <div class="ks-section">
+                        <h3>1. Keycloak connection</h3>
+                        <div class="ks-grid">
+                            <div class="inputContainer">
+                                <input is="emby-input" type="url" data-cfg="KeycloakPublicUrl" label="Keycloak public URL" placeholder="https://auth.example.com" />
+                                <div class="fieldDescription">The URL users see. The token issuer is built from it.</div>
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="url" data-cfg="KeycloakInternalUrl" label="Keycloak internal URL (optional)" placeholder="http://keycloak:8080" />
+                                <div class="fieldDescription">Back-channel URL Jellyfin uses to reach Keycloak (e.g. a Docker network name). Discovered endpoints are rewritten to it.</div>
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="text" data-cfg="Realm" label="Realm" placeholder="media" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="text" data-cfg="KeycloakPublicIssuer" label="Expected issuer override (advanced)" />
+                                <div class="fieldDescription">Leave blank to use <code>{public URL}/realms/{realm}</code>.</div>
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="text" data-cfg="AuthClientId" label="Sign-in client id" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="text" data-cfg="BridgeClientId" label="Bridge (service account) client id" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="text" data-cfg="JellyfinUserRole" label="Jellyfin access realm role" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="text" data-cfg="SeerrUserRole" label="Seerr access realm role" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="text" data-cfg="ManagedGroupName" label="Managed group" />
+                                <div class="fieldDescription">Users the plugin creates go here. Outbound changes require membership.</div>
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="text" data-cfg="AllowedMediaGroups" data-type="list" label="Allowed media groups (comma separated)" />
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="text" data-cfg="AllowedMediaRoles" data-type="list" label="Extra allowed roles (comma separated)" />
+                                <div class="fieldDescription">Roles a media-only account may hold besides the media roles and Keycloak defaults. Use <code>client/role</code> for client roles.</div>
+                            </div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="number" min="2" max="120" data-cfg="HttpTimeoutSeconds" data-type="int" label="HTTP timeout (seconds)" />
+                            </div>
+                        </div>
+                        <div class="ks-actions">
+                            <button is="emby-button" type="button" class="raised" id="ksDiscover"><span>Save &amp; test discovery</span></button>
+                        </div>
+                        <div id="ksDiscoverResult"></div>
+                    </div>
+
+                    <div class="ks-section">
+                        <h3>2. Create the Keycloak objects</h3>
+                        <p class="ks-muted ks-small">Import this file in Keycloak (Realm settings › Action › Partial import, “Skip” existing), or run the equivalent script. Secrets are never included: Keycloak generates them and you paste them below.</p>
+                        <div class="ks-grid">
+                            <div class="selectContainer">
+                                <select is="emby-select" id="ksKcVersion" label="Keycloak version">
+                                    <option value="26">26 or newer</option>
+                                    <option value="25">25</option>
+                                    <option value="24">24 or older</option>
+                                </select>
+                            </div>
+                            <div class="checkboxContainer">
+                                <label><input is="emby-checkbox" type="checkbox" id="ksViewRealm" /><span>Also grant <code>view-realm</code> (enables realm security checks)</span></label>
+                            </div>
+                        </div>
+                        <div class="ks-actions">
+                            <button is="emby-button" type="button" class="raised" id="ksDownloadImport"><span>Download Partial Import JSON</span></button>
+                            <button is="emby-button" type="button" class="raised" id="ksDownloadKcadm"><span>Download kcadm.sh script</span></button>
+                        </div>
+                    </div>
+
+                    <div class="ks-section">
+                        <h3>3. Secrets</h3>
+                        <p class="ks-muted ks-small">Stored in the plugin data folder (<code>secrets.json</code>, mode 0600), never in the plugin configuration. Environment variables override the file. Values are write-only.</p>
+                        <div id="ksSecrets"></div>
+                    </div>
+
+                    <div class="ks-section">
+                        <h3>4. Sign-in</h3>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" data-cfg="AllowJitUserCreation" /><span>Create Jellyfin users on first Keycloak sign-in (JIT)</span></label>
+                            <div class="fieldDescription">Off by default. When on, any account with the Jellyfin role can create its own Jellyfin user by signing in.</div>
+                        </div>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" data-cfg="EnableTotpSuffix" /><span>Accept a 6-digit one-time code appended to the password</span></label>
+                        </div>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" data-cfg="AllowUnresolvedAliasLogin" /><span>Allow signing in with the Keycloak username or email instead of the Jellyfin username</span></label>
+                            <div class="fieldDescription">Off by default. When on, an unknown sign-in name may resolve to a linked user through its Keycloak alias.</div>
+                        </div>
+                        <div class="ks-grid">
+                            <div class="inputContainer"><input is="emby-input" type="number" min="1" data-cfg="RateLimitPerUsername" data-type="int" label="Attempts per account per window" /></div>
+                            <div class="inputContainer"><input is="emby-input" type="number" min="1" data-cfg="RateLimitPerIp" data-type="int" label="Attempts per IP per window" /></div>
+                            <div class="inputContainer"><input is="emby-input" type="number" min="10" data-cfg="RateLimitWindowSeconds" data-type="int" label="Rate-limit window (seconds)" /></div>
+                            <div class="inputContainer"><input is="emby-input" type="number" min="0" data-cfg="InitialPasswordWindowSeconds" data-type="int" label="Initial password window (seconds)" /></div>
+                        </div>
+                    </div>
+
+                    <div class="ks-section">
+                        <h3>5. Keycloak → Jellyfin sync</h3>
+                        <div id="ksShadowNotice"></div>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" data-cfg="EnableInboundSync" /><span>Sync account state from Keycloak (disable, re-enable, delete)</span></label>
+                        </div>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" data-cfg="EnableInboundHardDelete" /><span>Hard-delete Jellyfin users whose Keycloak account was deleted (after the grace period)</span></label>
+                            <div class="fieldDescription">Off by default: a confirmed Keycloak deletion only disables the Jellyfin user. Administrators are never deleted.</div>
+                        </div>
+                        <div class="ks-grid">
+                            <div class="inputContainer"><input is="emby-input" type="number" min="10" data-cfg="AdminEventsPollIntervalSeconds" data-type="int" label="Admin events poll interval (seconds)" /></div>
+                            <div class="inputContainer"><input is="emby-input" type="number" min="1" data-cfg="AdminEventsMaxGapHours" data-type="int" label="Full reconcile when the gap exceeds (hours)" /></div>
+                            <div class="inputContainer"><input is="emby-input" type="number" min="0" data-cfg="DeleteGracePeriodDays" data-type="int" label="Delete grace period (days)" /></div>
+                            <div class="inputContainer"><input is="emby-input" type="number" min="1" data-cfg="NotFoundConfirmationMinutes" data-type="int" label="“Not found” confirmation delay (minutes)" /></div>
+                            <div class="inputContainer"><input is="emby-input" type="number" min="0" data-cfg="CircuitBreakerMaxDeletesPerCycle" data-type="int" label="Circuit breaker: max deletes per cycle" /></div>
+                            <div class="inputContainer"><input is="emby-input" type="number" min="0" max="100" data-cfg="CircuitBreakerMaxDisablePercent" data-type="int" label="Circuit breaker: max % disabled per cycle" /></div>
+                            <div class="inputContainer"><input is="emby-input" type="number" min="0" data-cfg="CircuitBreakerMinDisableCount" data-type="int" label="Circuit breaker: always allow this many disables" /></div>
+                            <div class="inputContainer"><input is="emby-input" type="number" min="1" max="1440" data-cfg="CircuitBreakerWindowMinutes" data-type="int" label="Circuit breaker: rolling window (minutes)" /></div>
+                        </div>
+                        <div class="fieldDescription">The breaker counts destructive actions of every cycle within the rolling window and latches until an administrator approves the halted plan. The “not found” delay is never below 5 minutes.</div>
+                    </div>
+
+                    <div class="ks-section">
+                        <h3>6. Jellyfin → Keycloak (outbound)</h3>
+                        <div class="selectContainer">
+                            <select is="emby-select" data-cfg="OutboundMode" label="Outbound backend">
+                                <option value="Disabled">Disabled (read-only bridge)</option>
+                                <option value="GuardSpi">Guard SPI (recommended)</option>
+                                <option value="DedicatedRealm">Dedicated media realm (manage-users)</option>
+                                <option value="FineGrainedV2">Fine-grained admin permissions v2 (refused: unverifiable)</option>
+                                <option value="ManageUsersInterlockOnly">manage-users on a shared realm (refused) ⚠️</option>
+                            </select>
+                            <div class="fieldDescription">Needed for creating media users, password sync and Keycloak deletes. Outbound changes on a shared realm require the Tier 2 Guard SPI; FGAP v2 and shared-realm manage-users are refused because the plugin cannot verify their boundary.</div>
+                        </div>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" data-cfg="AcknowledgeInterlockOnly" /><span>I understand the interlock-only risk (informational: it no longer unlocks stock writes)</span></label>
+                        </div>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" data-cfg="AcknowledgeDedicatedRealm" /><span>This realm holds only media users (dedicated realm)</span></label>
+                            <div class="fieldDescription">Informational only: Dedicated-realm mode is used only when the plugin verifies that every realm user is in the managed group. Never valid for <code>master</code>.</div>
+                        </div>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" data-cfg="EnableWebhooks" /><span>Accept signed webhooks from the Guard SPI</span></label>
+                            <div class="fieldDescription">Endpoint: <code id="ksWebhookUrl"></code></div>
+                        </div>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" data-cfg="EnableNativeCreateHook" /><span>Mirror users created in Jellyfin’s dashboard into Keycloak</span></label>
+                            <div class="fieldDescription">ShareLinks guests, hidden users and administrators are always excluded.</div>
+                        </div>
+                        <div class="inputContainer">
+                            <input is="emby-input" type="text" data-cfg="ExcludedUsernamePrefixes" data-type="list" label="Also exclude usernames starting with (comma separated)" />
+                        </div>
+                    </div>
+
+                    <div class="ks-section">
+                        <h3>7. Seerr</h3>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" data-cfg="EnableSeerrSync" /><span>Grant and revoke Seerr access from the Seerr role</span></label>
+                        </div>
+                        <div class="ks-grid">
+                            <div class="inputContainer"><input is="emby-input" type="url" data-cfg="SeerrUrl" label="Seerr URL" placeholder="http://seerr:5055" /></div>
+                            <div class="inputContainer">
+                                <input is="emby-input" type="number" min="0" data-cfg="SeerrDefaultPermissions" data-type="int" label="Default permissions bitmask" />
+                                <div class="fieldDescription">32 = Request. The admin bit (2) is always refused.</div>
+                            </div>
+                        </div>
+                        <div class="checkboxContainer">
+                            <label><input is="emby-checkbox" type="checkbox" data-cfg="SeerrDeleteOnRoleRemoval" /><span>Delete the Seerr user (instead of removing permissions) when the role is removed</span></label>
+                        </div>
+                    </div>
+
+                    <div class="ks-actions">
+                        <button is="emby-button" type="submit" class="raised button-submit block"><span>Save</span></button>
+                    </div>
+                </form>
+            </div>
+
+            <!-- ============================== TAB 2: DIAGNOSTICS ============================== -->
+            <div class="ks-panel" data-panel="diagnostics" hidden>
+                <div class="ks-section">
+                    <h3>Health check</h3>
+                    <p class="ks-muted ks-small">Read-only. Optionally enter a test account to probe the full sign-in path (a wrong password counts toward Keycloak’s brute-force limit).</p>
+                    <div class="ks-grid">
+                        <div class="inputContainer"><input is="emby-input" type="text" id="ksHealthUser" label="Test username (optional)" autocomplete="off" /></div>
+                        <div class="inputContainer"><input is="emby-input" type="password" id="ksHealthPassword" label="Test password (optional)" autocomplete="new-password" /></div>
+                    </div>
+                    <div class="ks-actions">
+                        <button is="emby-button" type="button" class="raised" id="ksRunHealth"><span>Run health check</span></button>
+                    </div>
+                    <div id="ksHealthResult"></div>
+                </div>
+
+                <div class="ks-section">
+                    <h3>Test a user (dry run, zero changes)</h3>
+                    <div class="ks-grid">
+                        <div class="inputContainer"><input is="emby-input" type="text" id="ksDryKeycloak" label="Keycloak username, email or id" autocomplete="off" /></div>
+                        <div class="selectContainer">
+                            <select is="emby-select" id="ksDryJellyfin" label="…or a linked Jellyfin user"><option value="">—</option></select>
+                        </div>
+                        <div class="inputContainer"><input is="emby-input" type="password" id="ksDryPassword" label="Password for a live check (optional)" autocomplete="new-password" /></div>
+                    </div>
+                    <div class="ks-actions">
+                        <button is="emby-button" type="button" class="raised" id="ksRunDry"><span>Simulate</span></button>
+                    </div>
+                    <div id="ksDryResult"></div>
+                </div>
+
+                <div class="ks-section">
+                    <h3>End-to-end smoke test</h3>
+                    <p class="ks-muted ks-small">Needs an outbound backend. Creates a disposable <code>jf-kc-selftest-…</code> account in Keycloak and Jellyfin, signs in, changes the password, signs in again, then deletes everything.</p>
+                    <div class="ks-actions">
+                        <button is="emby-button" type="button" class="raised" id="ksRunSmoke"><span>Run smoke test…</span></button>
+                    </div>
+                    <div id="ksSmokeResult"></div>
+                </div>
+            </div>
+
+            <!-- ============================== TAB 3: USERS & SYNC ============================== -->
+            <div class="ks-panel" data-panel="users" hidden>
+                <div id="ksShadowBanner"></div>
+                <div id="ksBreakerBanner"></div>
+                <div id="ksAlerts"></div>
+
+                <div class="ks-section">
+                    <h3>Sync status</h3>
+                    <div id="ksSyncStatus" class="ks-small"></div>
+                    <div class="ks-actions">
+                        <button is="emby-button" type="button" class="raised" id="ksReconcile"><span>Reconcile now</span></button>
+                        <button is="emby-button" type="button" class="raised" id="ksCreateMedia"><span>Create media user…</span></button>
+                        <button is="emby-button" type="button" class="raised" id="ksRefreshUsers"><span>Refresh</span></button>
+                    </div>
+                </div>
+
+                <div class="ks-section">
+                    <h3>Users</h3>
+                    <div class="ks-table-wrap">
+                        <table class="ks-table">
+                            <thead>
+                            <tr>
+                                <th>User</th><th>Sign-in</th><th>Status</th><th>Keycloak account</th><th>Eligibility</th><th>Seerr</th><th>Password sync</th><th>Keycloak delete</th><th>Actions</th>
+                            </tr>
+                            </thead>
+                            <tbody id="ksUserRows"></tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="ks-section">
+                    <h3>Audit log</h3>
+                    <div class="ks-actions">
+                        <input type="search" class="ks-text-input" id="ksAuditFilter" placeholder="Filter (user, event, text)" style="max-width: 22rem;" />
+                        <button is="emby-button" type="button" class="raised" id="ksAuditRefresh"><span>Refresh</span></button>
+                    </div>
+                    <div class="ks-table-wrap">
+                        <table class="ks-table ks-small">
+                            <thead><tr><th>Time</th><th>Severity</th><th>Event</th><th>User</th><th>Message</th></tr></thead>
+                            <tbody id="ksAuditRows"></tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="ks-section">
+                    <h3>Emergency</h3>
+                    <p class="ks-muted ks-small">Moves every Keycloak user back to local sign-in with a new random password (set passwords afterwards in Dashboard › Users). Links are kept. If the dashboard is unreachable, see the README for the SQLite fallback.</p>
+                    <div class="ks-actions">
+                        <button is="emby-button" type="button" class="raised" id="ksRevertAll" style="background:#a33;color:#fff;"><span>Revert all users to local sign-in…</span></button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Generic modal (confirmations, link picker, create media user). Never window.confirm. -->
+    <div class="ks-modal" id="ksModal" hidden role="dialog" aria-modal="true">
+        <div class="ks-modal-box">
+            <h3 id="ksModalTitle"></h3>
+            <div id="ksModalBody"></div>
+            <div class="ks-actions" style="justify-content: flex-end; margin-top: 1rem;">
+                <button is="emby-button" type="button" class="raised" id="ksModalCancel"><span>Cancel</span></button>
+                <button is="emby-button" type="button" class="raised button-submit" id="ksModalOk"><span>OK</span></button>
+            </div>
+        </div>
+    </div>
+
+    <div class="ks-toast" id="ksToast" hidden></div>
+</div>
+</body>
+</html>

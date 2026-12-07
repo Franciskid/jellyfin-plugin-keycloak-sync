@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>Jellyfin.Plugin.KeycloakSync</RootNamespace>
+    <AssemblyName>Jellyfin.Plugin.KeycloakSync</AssemblyName>
+    <Version>1.0.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Build against the earliest 12.x package (assembly version 12.0.0.0) so the
+         one DLL loads on every 12.x server (verified against 12.4.0). Matches
+         targetAbi in meta.json. This is the ONLY package reference: everything
+         else (System.Text.Json, System.Security.Cryptography, System.Net.Http.Json,
+         ASP.NET Core) ships with the .NET 10 runtime Jellyfin already loads, so
+         the release ZIP contains a single DLL. -->
+    <PackageReference Include="Jellyfin.Controller" Version="12.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Web\configPage.html" />
+    <EmbeddedResource Include="Web\keycloak-sync-config.js" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Jellyfin.Plugin.KeycloakSync.Tests" />
+  </ItemGroup>
+
+</Project>
