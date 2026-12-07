@@ -102,6 +102,7 @@ public sealed class UserMutationService
     private readonly SyncStateStore _state;
     private readonly KeycloakSyncPaths _paths;
     private readonly ILogger<UserMutationService> _logger;
+    private readonly SemaphoreSlim _adminBreakGlassLock = new(1, 1);
 
     /// <summary>Initializes a new instance of the <see cref="UserMutationService"/> class.</summary>
     /// <param name="userManager">User manager.</param>
@@ -546,60 +547,74 @@ public sealed class UserMutationService
     public async Task<MutationResult> LinkAsync(Guid jellyfinUserId, KeycloakUser keycloakUser, bool createdByPlugin, DateTime? initialPasswordDeadlineUtc, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(keycloakUser);
-        using (await _locks.AcquireAsync(jellyfinUserId, cancellationToken).ConfigureAwait(false))
+        await _adminBreakGlassLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var user = _userManager.GetUserById(jellyfinUserId);
-            if (user is null)
+            using (await _locks.AcquireAsync(jellyfinUserId, cancellationToken).ConfigureAwait(false))
             {
-                return MutationResult.Refused("Jellyfin user not found.");
+                var user = _userManager.GetUserById(jellyfinUserId);
+                if (user is null)
+                {
+                    return MutationResult.Refused("Jellyfin user not found.");
+                }
+
+                var isAdmin = user.HasPermission(PermissionKind.IsAdministrator);
+                if (isAdmin && !AnotherEnabledLocalAdminRemains(jellyfinUserId))
+                {
+                    return MutationResult.Refused("At least one enabled administrator must stay on local sign-in (break-glass). Create or enable another local administrator first.");
+                }
+
+                if (_links.GetByJellyfinUserId(jellyfinUserId) is not null)
+                {
+                    return MutationResult.Refused("This Jellyfin user is already linked.");
+                }
+
+                if (_links.GetBySub(keycloakUser.Id) is not null)
+                {
+                    return MutationResult.Refused("This Keycloak user is already linked to another Jellyfin user.");
+                }
+
+                if (!string.IsNullOrEmpty(keycloakUser.ServiceAccountClientId))
+                {
+                    return MutationResult.Refused("Service accounts cannot be linked.");
+                }
+
+                // Pending local reset PINs are invalidated BEFORE the switch; any failure aborts the link.
+                if (InvalidateLocalResetPinsStrict(user) is { } pinError)
+                {
+                    return pinError;
+                }
+
+                var link = new LinkRecord
+                {
+                    JellyfinUserId = jellyfinUserId,
+                    KeycloakSub = keycloakUser.Id,
+                    KeycloakUsername = keycloakUser.Username,
+                    KeycloakEmail = keycloakUser.Email,
+                    KeycloakEnabled = keycloakUser.Enabled,
+                    LinkedAtUtc = DateTime.UtcNow,
+                    CreatedByPlugin = createdByPlugin,
+                    InitialPasswordDeadlineUtc = initialPasswordDeadlineUtc,
+                    PreviousAuthenticationProviderId = user.AuthenticationProviderId,
+                    PreviousPasswordResetProviderId = user.PasswordResetProviderId
+                };
+
+                await _links.AddAsync(link, cancellationToken).ConfigureAwait(false);
+                user.AuthenticationProviderId = KeycloakAuthenticationProvider.ProviderId;
+                user.PasswordResetProviderId = KeycloakPasswordResetProvider.ProviderId;
+                await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
+                var message = isAdmin
+                    ? $"Linked administrator to Keycloak user {keycloakUser.Username} for sign-in (auto-disable, auto-delete and outbound Keycloak writes stay blocked)."
+                    : $"Linked to Keycloak user {keycloakUser.Username}; sign-in now goes through Keycloak.";
+                _audit.Write("user.linked", message, "info", user.Id, user.Username, keycloakUser.Id);
+                return MutationResult.Ok(isAdmin
+                    ? "Linked administrator to Keycloak sign-in. Auto-disable, auto-delete and outbound Keycloak writes stay blocked."
+                    : "Linked. This user now signs in with their Keycloak password.");
             }
-
-            if (user.HasPermission(PermissionKind.IsAdministrator))
-            {
-                return MutationResult.Refused("Administrators stay on local sign-in (break-glass); they cannot be linked.");
-            }
-
-            if (_links.GetByJellyfinUserId(jellyfinUserId) is not null)
-            {
-                return MutationResult.Refused("This Jellyfin user is already linked.");
-            }
-
-            if (_links.GetBySub(keycloakUser.Id) is not null)
-            {
-                return MutationResult.Refused("This Keycloak user is already linked to another Jellyfin user.");
-            }
-
-            if (!string.IsNullOrEmpty(keycloakUser.ServiceAccountClientId))
-            {
-                return MutationResult.Refused("Service accounts cannot be linked.");
-            }
-
-            // Pending local reset PINs are invalidated BEFORE the switch; any failure aborts the link.
-            if (InvalidateLocalResetPinsStrict(user) is { } pinError)
-            {
-                return pinError;
-            }
-
-            var link = new LinkRecord
-            {
-                JellyfinUserId = jellyfinUserId,
-                KeycloakSub = keycloakUser.Id,
-                KeycloakUsername = keycloakUser.Username,
-                KeycloakEmail = keycloakUser.Email,
-                KeycloakEnabled = keycloakUser.Enabled,
-                LinkedAtUtc = DateTime.UtcNow,
-                CreatedByPlugin = createdByPlugin,
-                InitialPasswordDeadlineUtc = initialPasswordDeadlineUtc,
-                PreviousAuthenticationProviderId = user.AuthenticationProviderId,
-                PreviousPasswordResetProviderId = user.PasswordResetProviderId
-            };
-
-            await _links.AddAsync(link, cancellationToken).ConfigureAwait(false);
-            user.AuthenticationProviderId = KeycloakAuthenticationProvider.ProviderId;
-            user.PasswordResetProviderId = KeycloakPasswordResetProvider.ProviderId;
-            await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
-            _audit.Write("user.linked", $"Linked to Keycloak user {keycloakUser.Username}; sign-in now goes through Keycloak.", "info", user.Id, user.Username, keycloakUser.Id);
-            return MutationResult.Ok("Linked.");
+        }
+        finally
+        {
+            _adminBreakGlassLock.Release();
         }
     }
 
@@ -633,56 +648,71 @@ public sealed class UserMutationService
     /// <returns>The outcome.</returns>
     public async Task<MutationResult> SwitchProviderAsync(Guid jellyfinUserId, bool toKeycloak, CancellationToken cancellationToken)
     {
-        using (await _locks.AcquireAsync(jellyfinUserId, cancellationToken).ConfigureAwait(false))
+        if (toKeycloak)
         {
-            var user = _userManager.GetUserById(jellyfinUserId);
-            if (user is null)
-            {
-                return MutationResult.Refused("Jellyfin user not found.");
-            }
+            await _adminBreakGlassLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
 
+        try
+        {
+            using (await _locks.AcquireAsync(jellyfinUserId, cancellationToken).ConfigureAwait(false))
+            {
+                var user = _userManager.GetUserById(jellyfinUserId);
+                if (user is null)
+                {
+                    return MutationResult.Refused("Jellyfin user not found.");
+                }
+
+                if (toKeycloak)
+                {
+                    if (user.HasPermission(PermissionKind.IsAdministrator) && !AnotherEnabledLocalAdminRemains(jellyfinUserId))
+                    {
+                        return MutationResult.Refused("At least one enabled administrator must stay on local sign-in (break-glass). Create or enable another local administrator first.");
+                    }
+
+                    if (_links.GetByJellyfinUserId(jellyfinUserId) is null)
+                    {
+                        return MutationResult.Refused("Link the user to a Keycloak account first.");
+                    }
+
+                    if (IsOurs(user) && string.Equals(user.AuthenticationProviderId, KeycloakAuthenticationProvider.ProviderId, StringComparison.Ordinal) && _links.GetByJellyfinUserId(jellyfinUserId)?.InboundSuspended != true)
+                    {
+                        return MutationResult.Ok("Already on Keycloak sign-in.", changed: false);
+                    }
+
+                    if (InvalidateLocalResetPinsStrict(user) is { } pinError)
+                    {
+                        return pinError;
+                    }
+
+                    user.AuthenticationProviderId = KeycloakAuthenticationProvider.ProviderId;
+                    user.PasswordResetProviderId = KeycloakPasswordResetProvider.ProviderId;
+                    await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
+                    await _links.ReviseAsync(jellyfinUserId, l => { l.InboundSuspended = false; l.InboundSuspendedReason = null; l.RevertPending = false; l.RevertWasEnabled = null; }, cancellationToken).ConfigureAwait(false);
+                    _audit.Write("user.provider", "Switched to Keycloak sign-in.", "info", user.Id, user.Username);
+                    return MutationResult.Ok("Switched to Keycloak.");
+                }
+
+                if (!IsOurs(user) && _links.GetByJellyfinUserId(jellyfinUserId)?.RevertPending != true)
+                {
+                    return MutationResult.Ok("Already on local sign-in.", changed: false);
+                }
+
+                if (await RevertUserUnlockedAsync(user, "switched to local sign-in", cancellationToken).ConfigureAwait(false) is { } refused)
+                {
+                    return refused;
+                }
+
+                _audit.Write("user.provider", "Switched to local sign-in with a new random password.", "warning", user.Id, user.Username);
+                return MutationResult.Ok("Switched to local sign-in. Set a new password in Dashboard > Users.");
+            }
+        }
+        finally
+        {
             if (toKeycloak)
             {
-                if (user.HasPermission(PermissionKind.IsAdministrator))
-                {
-                    return MutationResult.Refused("Administrators stay on local sign-in.");
-                }
-
-                if (_links.GetByJellyfinUserId(jellyfinUserId) is null)
-                {
-                    return MutationResult.Refused("Link the user to a Keycloak account first.");
-                }
-
-                if (IsOurs(user) && string.Equals(user.AuthenticationProviderId, KeycloakAuthenticationProvider.ProviderId, StringComparison.Ordinal) && _links.GetByJellyfinUserId(jellyfinUserId)?.InboundSuspended != true)
-                {
-                    return MutationResult.Ok("Already on Keycloak sign-in.", changed: false);
-                }
-
-                if (InvalidateLocalResetPinsStrict(user) is { } pinError)
-                {
-                    return pinError;
-                }
-
-                user.AuthenticationProviderId = KeycloakAuthenticationProvider.ProviderId;
-                user.PasswordResetProviderId = KeycloakPasswordResetProvider.ProviderId;
-                await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
-                await _links.ReviseAsync(jellyfinUserId, l => { l.InboundSuspended = false; l.InboundSuspendedReason = null; l.RevertPending = false; l.RevertWasEnabled = null; }, cancellationToken).ConfigureAwait(false);
-                _audit.Write("user.provider", "Switched to Keycloak sign-in.", "info", user.Id, user.Username);
-                return MutationResult.Ok("Switched to Keycloak.");
+                _adminBreakGlassLock.Release();
             }
-
-            if (!IsOurs(user) && _links.GetByJellyfinUserId(jellyfinUserId)?.RevertPending != true)
-            {
-                return MutationResult.Ok("Already on local sign-in.", changed: false);
-            }
-
-            if (await RevertUserUnlockedAsync(user, "switched to local sign-in", cancellationToken).ConfigureAwait(false) is { } refused)
-            {
-                return refused;
-            }
-
-            _audit.Write("user.provider", "Switched to local sign-in with a new random password.", "warning", user.Id, user.Username);
-            return MutationResult.Ok("Switched to local sign-in. Set a new password in Dashboard > Users.");
         }
     }
 
@@ -807,6 +837,16 @@ public sealed class UserMutationService
     /// <param name="jellyfinUserId">The user.</param>
     /// <returns>The number of device rows left.</returns>
     public int CountDevices(Guid jellyfinUserId) => _deviceManager.GetDevices(new DeviceQuery { UserId = jellyfinUserId }).Items.Count;
+
+    /// <summary>Whether at least one other enabled Jellyfin administrator stays on local sign-in (break-glass).</summary>
+    /// <param name="exceptUserId">The administrator being linked or switched to Keycloak.</param>
+    /// <returns>True when another enabled local administrator remains.</returns>
+    public bool AnotherEnabledLocalAdminRemains(Guid exceptUserId)
+        => _userManager.GetUsers().Any(u =>
+            !u.Id.Equals(exceptUserId)
+            && u.HasPermission(PermissionKind.IsAdministrator)
+            && !u.HasPermission(PermissionKind.IsDisabled)
+            && !IsOurs(u));
 
     /// <summary>
     /// Builds a stored local password hash nobody can match: Jellyfin's PHC format

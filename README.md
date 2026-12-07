@@ -2,7 +2,7 @@
 
 Use your Keycloak accounts to sign in to Jellyfin on every client: Fire TV, Swiftfin, Streamyfin, Kodi, Seerr, and the web client. People type their normal username and password, without Quick Connect workarounds and without running a separate LDAP server.
 
-When you remove someone's access or delete their account in Keycloak, Jellyfin disables their profile (keeping their watch history) and revokes Seerr access. When you turn on outbound sync for a family or media-only user, password changes and account provisioning stay in sync between Jellyfin, Keycloak, and Seerr, while your admin account stays local and untouched.
+When you remove someone's access or delete their account in Keycloak, Jellyfin disables their profile (keeping their watch history) and revokes Seerr access. When you turn on outbound sync for a family or media-only user, password changes and account provisioning stay in sync between Jellyfin, Keycloak, and Seerr, while at least one local break-glass administrator stays local and administrators can never be disabled, deleted, or modified in Keycloak by the plugin.
 
 `Jellyfin 12.0+` · `Keycloak 24–26+` · `no LDAP server` · `single DLL` · `shadow mode by default` · `optional Seerr sync`
 
@@ -12,7 +12,7 @@ Most Jellyfin TV and mobile apps (official Fire TV / Android TV, Swiftfin, Strea
 
 If you want one Keycloak password across your homelab and your TV apps, you previously had to pick between three awkward workarounds: force family members to pair every TV with Quick Connect, host and sync a separate LDAP directory next to Keycloak, or give up password sync and lifecycle management completely.
 
-This plugin talks straight to Keycloak from Jellyfin. Your admin account stays on Jellyfin's local sign-in so you can never lock yourself out, and every outbound write (password sync or account deletion) requires both a per-user opt-in switch and proof that the Keycloak account only holds media roles.
+This plugin talks straight to Keycloak from Jellyfin. At least one enabled administrator always stays on Jellyfin's local sign-in so a Keycloak outage can never lock you out (additional administrators can link to Keycloak for sign-in while auto-disable, auto-delete, and outbound Keycloak writes stay blocked), and every outbound write requires both a per-user opt-in switch and proof that the Keycloak account only holds media roles.
 
 ## How it differs from existing plugins
 
@@ -56,14 +56,14 @@ The settings page has three tabs: **Setup**, **Diagnostics**, and **Users & Sync
 3. Paste both client secrets into the **Secrets** section. Secrets are stored in `<jellyfin-data>/keycloak-sync/secrets.json` (mode `0600`) or supplied via `JELLYFIN_KEYCLOAK_*` environment variables, never in Jellyfin's plugin XML.
 4. Turn on **Save admin events** in Keycloak under **Realm settings → Events → Admin events settings** for 30-second revocation sync.
 5. Open **Diagnostics** and run the **Health check**. It tests OIDC discovery, JWKS, real read endpoints, roles, the managed group, brute-force settings, required actions, Seerr (`localLogin` / `newPlexLogin` warnings), and coexisting plugins such as ShareLinks. Use the **Dry-run simulator** to test any account without changing anything.
-6. Open **Users & Sync** to link existing accounts or create new media users. On Keycloak 26 realms with the default user profile enabled, fill in email, first name, and last name when creating a media user so password sign-in works right away. The plugin starts in **Shadow mode**, showing every disable or delete it would run before you switch to **Enforce**.
+6. Open **Users & Sync**. Use **Find matching accounts** to match existing Jellyfin and Keycloak users with the same name and choose which ones to link (switching them from their local Jellyfin password to their Keycloak password while keeping watch history and paired devices), or leave them unlinked to keep separate passwords. On Keycloak 26 realms with the default user profile enabled, fill in email, first name, and last name when creating a media user so password sign-in works right away. The plugin starts in **Preview mode (Shadow mode)**: manual linking and Keycloak sign-in work right away, while automatic Keycloak → Jellyfin/Seerr sync only previews what it would do until you click **Approve & switch to enforce**.
 
 To turn on password sync, account creation, and account deletion on a shared realm (such as `homelab`), drop the optional [keycloak-media-bridge.jar](keycloak-spi/README.md) into Keycloak's `providers/` folder and set `OutboundMode` to **Guard SPI**. The plugin detects `/realms/<realm>/media-bridge/health` automatically and enables signed webhooks.
 
 ## Safety rails
 
-- Administrators stay on Jellyfin's local authentication provider. The plugin refuses to link, sign in, sync passwords for, disable, or delete any Jellyfin administrator.
-- Shadow mode is on by default on a fresh install, and hard deletion of Jellyfin accounts on Keycloak deletion is off by default (accounts are only disabled unless you opt in and wait through the 14-day grace period).
+- Break-glass admin protection: at least one enabled Jellyfin administrator must always stay on local sign-in so a Keycloak outage cannot lock you out. Additional administrators may be linked to Keycloak for sign-in, while automatic disable, automatic delete, Seerr sync, password push, and Keycloak deletion remain blocked for all administrators.
+- Preview mode (Shadow mode) is on by default on a fresh install: manual linking and Keycloak sign-in work right away, while automatic inbound sync only previews planned actions until you approve Enforce mode. Hard deletion of Jellyfin accounts on Keycloak deletion is off by default (accounts are only disabled unless you opt in and wait through the 14-day grace period).
 - A latching circuit breaker halts enforcement if a cycle would delete more than one user or disable more than 10% of linked users inside the rolling window. Approving a halted batch requires quoting its plan hash.
 - Unknown usernames fail locally without calling Keycloak (when JIT is off), paired with per-username and per-IP rate limits so public login attempts cannot lock out other Keycloak users via brute-force detection.
 - Uninstalling or reverting is one button: **Revert all users to local sign-in** moves linked users back to Jellyfin's default provider, clears pending reset PINs, rotates their local password hashes so stale pre-migration passwords never work again, and suspends inbound sync.

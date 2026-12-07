@@ -126,7 +126,7 @@ function download(filename, text, mime) {
 
 export default function (view) {
     const $ = function (sel) { return view.querySelector(sel); };
-    const state = { config: null, status: null, users: [], toastTimer: null, modalHandler: null };
+    const state = { config: null, status: null, users: [], matches: [], matchesLoaded: false, toastTimer: null, modalHandler: null };
 
     // ------------------------------------------------------------------ helpers
     function toast(message, isError) {
@@ -319,8 +319,8 @@ export default function (view) {
     function renderShadowNotice() {
         const shadow = !state.config || state.config.ShadowMode !== false;
         $('#ksShadowNotice').innerHTML = shadow
-            ? '<div class="ks-banner info">Shadow mode is <strong>on</strong>: the sync only records what it <em>would</em> do. Review the planned actions in “Users &amp; Sync”, then switch to enforce there.</div>'
-            : '<div class="ks-banner warn">Enforce mode: the sync disables, re-enables and deletes Jellyfin users.</div>';
+            ? '<div class="ks-banner info"><strong>Preview mode (Shadow mode) is ON</strong>: manual linking and Keycloak sign-in already work right now. Automatic sync from Keycloak (disabling users, deleting users, or changing Seerr access) only records what it <em>would</em> do. Review planned changes in “Users &amp; Sync” before switching to enforce.</div>'
+            : '<div class="ks-banner warn"><strong>Enforce mode is ON</strong>: changes in Keycloak (disabling accounts or removing access roles) apply automatically to linked non-admin users.</div>';
     }
 
     $('#ksDiscover').addEventListener('click', function (e) {
@@ -565,21 +565,142 @@ export default function (view) {
     });
 
     // ------------------------------------------------------------------ TAB 3: users & sync
-    async function refreshUsersTab() {
+    async function refreshUsersTab(showEmptyMatches) {
         try {
             const results = await Promise.all([loadStatus(), api('GET', 'KeycloakSync/PendingActions'), api('GET', 'KeycloakSync/Users')]);
             renderSyncState(results[0], results[1]);
             state.users = results[2] || [];
             renderUsers();
             await loadAudit();
+            if (results[0] && results[0].configured) {
+                await loadMatches(!!showEmptyMatches);
+            } else {
+                $('#ksMatchesHost').innerHTML = '';
+            }
         } catch (err) {
             toast(await readError(err), true);
         }
     }
 
+    async function loadMatches(showEmpty) {
+        const host = $('#ksMatchesHost');
+        try {
+            const r = await api('GET', 'KeycloakSync/Matches');
+            if (r && r.error) {
+                state.matches = [];
+                if (showEmpty) {
+                    host.innerHTML = '<div class="ks-banner warn">Could not scan for matching accounts: ' + escapeHtml(r.error) + '</div>';
+                }
+
+                return;
+            }
+
+            state.matches = (r && r.matches) || [];
+            state.matchesLoaded = true;
+            renderMatches(showEmpty, r ? r.checkedUsers : 0);
+        } catch (err) {
+            state.matches = [];
+            if (showEmpty) {
+                host.innerHTML = '<div class="ks-banner warn">Could not scan for matching accounts: ' + escapeHtml(await readError(err)) + '</div>';
+            }
+        }
+    }
+
+    function renderMatches(showEmpty, checkedUsers) {
+        const host = $('#ksMatchesHost');
+        const matches = state.matches || [];
+        if (!matches.length) {
+            host.innerHTML = showEmpty
+                ? '<div class="ks-box"><p class="ks-small ks-muted" style="margin:0;">Checked ' + escapeHtml(checkedUsers || 0) + ' unlinked Jellyfin account(s): no matching unlinked Keycloak usernames found.</p></div>'
+                : '';
+            return;
+        }
+
+        const rows = matches.map(function (m) {
+            const readiness = !m.canLink
+                ? chip('break-glass admin', 'neutral') + '<div class="ks-small ks-muted">' + escapeHtml(m.cannotLinkReason || '') + '</div>'
+                : m.readyToSignIn
+                    ? chip('Ready to sign in', 'ok')
+                    : chip('Needs setup', 'warn') + '<div class="ks-small ks-muted">' + (m.warnings || []).map(escapeHtml).join(' ') + '</div>';
+            const linkBtn = m.canLink
+                ? '<button type="button" class="ks-link-btn ks-match-one" data-jf="' + escapeHtml(m.jellyfinUserId) + '" title="Switch ' + escapeHtml(m.jellyfinUsername) + ' from their local Jellyfin password to their Keycloak password.">Link…</button>'
+                : '<span class="ks-small ks-muted" title="' + escapeHtml(m.cannotLinkReason || '') + '">local break-glass</span>';
+            return '<tr>'
+                + '<td><input type="checkbox" class="ks-match-pick" value="' + escapeHtml(m.jellyfinUserId) + '"' + (m.canLink ? '' : ' disabled') + ' /></td>'
+                + '<td><strong>' + escapeHtml(m.jellyfinUsername) + '</strong>' + (m.isAdministrator ? ' ' + chip('admin', 'neutral') : '') + '</td>'
+                + '<td>' + escapeHtml(m.keycloakUsername) + (m.keycloakEmail ? ' <span class="ks-small ks-muted">(' + escapeHtml(m.keycloakEmail) + ')</span>' : '') + '</td>'
+                + '<td>' + readiness + '</td>'
+                + '<td class="ks-nowrap">' + linkBtn + '</td>'
+                + '</tr>';
+        }).join('');
+
+        const hasReady = matches.some(function (m) { return m.canLink && m.readyToSignIn; });
+        host.innerHTML = '<div class="ks-box">'
+            + '<h4>Suggested matches (' + escapeHtml(matches.length) + ' existing Jellyfin ↔ Keycloak account' + (matches.length === 1 ? '' : 's') + ')</h4>'
+            + '<p class="ks-small ks-muted" style="margin:0 0 .6rem;">These unlinked Jellyfin users have the same username in Keycloak. Passwords cannot be compared or copied between Jellyfin and Keycloak — <strong>linking switches a user to their Keycloak password</strong> (watch history and paired devices stay intact). Leave a user unchecked to keep them on a separate local Jellyfin password.</p>'
+            + '<div class="ks-table-wrap"><table class="ks-table ks-small"><thead><tr>'
+            + '<th></th><th>Jellyfin user</th><th>Keycloak account</th><th>Readiness</th><th>Action</th>'
+            + '</tr></thead><tbody>' + rows + '</tbody></table></div>'
+            + '<div class="ks-actions">'
+            + '<button is="emby-button" type="button" class="raised button-submit" id="ksLinkSelected"><span>Link selected…</span></button>'
+            + (hasReady ? '<button type="button" class="ks-link-btn" id="ksSelectReady">Select ready</button>' : '')
+            + '<button type="button" class="ks-link-btn" id="ksDismissMatches">Hide</button>'
+            + '</div></div>';
+    }
+
+    function confirmAndLinkMatches(selected) {
+        if (!selected.length) {
+            toast('Select at least one matching account first.', true);
+            return;
+        }
+
+        const warnings = [];
+        const hasAdmin = selected.some(function (m) { return m.isAdministrator; });
+        selected.forEach(function (m) {
+            if ((m.warnings || []).length) {
+                warnings.push('<li><strong>' + escapeHtml(m.jellyfinUsername) + '</strong>: ' + m.warnings.map(escapeHtml).join(' ') + '</li>');
+            }
+        });
+
+        let body = '<p>Switch <strong>' + escapeHtml(selected.map(function (m) { return m.jellyfinUsername; }).join(', ')) + '</strong> to sign in with their <strong>Keycloak password</strong>?</p>'
+            + '<p class="ks-small ks-muted">Watch history, favorites, and paired devices stay intact. Their old local Jellyfin password stops working immediately (you can revert to a local password anytime).</p>';
+        if (hasAdmin) {
+            body += '<div class="ks-banner info ks-small"><strong>Administrator note:</strong> linked administrators sign in with Keycloak while automatic disable/delete and outbound Keycloak writes stay permanently blocked. At least one other enabled administrator must stay on local sign-in as a break-glass fallback.</div>';
+        }
+
+        if (warnings.length) {
+            body += '<div class="ks-banner warn ks-small"><strong>Heads up before linking:</strong><ul style="margin:.35rem 0 0 1.2rem;padding:0;">' + warnings.join('') + '</ul></div>';
+        }
+
+        openModal(
+            'Link ' + (selected.length === 1 ? selected[0].jellyfinUsername : selected.length + ' accounts') + ' to Keycloak?',
+            body,
+            selected.length === 1 ? 'Link account' : 'Link ' + selected.length + ' accounts',
+            function () {
+                busy(null, async function () {
+                    const ok = [];
+                    const failed = [];
+                    for (let i = 0; i < selected.length; i++) {
+                        const m = selected[i];
+                        const r = await api('POST', 'KeycloakSync/Users/' + m.jellyfinUserId + '/Link', { Keycloak: m.keycloakSub, KeycloakSub: m.keycloakSub });
+                        if (r && r.success) {
+                            ok.push(m.jellyfinUsername);
+                        } else {
+                            failed.push(m.jellyfinUsername + ': ' + (r ? r.message : 'failed'));
+                        }
+                    }
+
+                    const msg = (ok.length ? 'Linked ' + ok.join(', ') + '.' : '') + (failed.length ? ' Refused: ' + failed.join('; ') : '');
+                    toast(msg || 'No accounts linked.', failed.length > 0);
+                    await refreshUsersTab(false);
+                });
+                return true;
+            });
+    }
+
     function actionsTable(actions) {
         if (!actions || !actions.length) {
-            return '<p class="ks-muted">Nothing planned.</p>';
+            return '<p class="ks-muted">Nothing planned right now.</p>';
         }
 
         return '<div class="ks-table-wrap"><table class="ks-table ks-small"><thead><tr><th>Action</th><th>User</th><th>Reason</th><th>Planned</th></tr></thead><tbody>'
@@ -591,10 +712,10 @@ export default function (view) {
 
     function renderSyncState(status, pending) {
         $('#ksShadowBanner').innerHTML = pending && pending.shadowMode
-            ? '<div class="ks-banner info"><strong>Shadow mode</strong>: these actions would run in enforce mode.'
+            ? '<div class="ks-banner info"><strong>Preview mode (Shadow mode) is ON</strong> — manual linking and Keycloak sign-in already work right now. Automatic sync from Keycloak (disabling users, deleting users, or changing Seerr permissions) is preview-only; any actions it <em>would</em> take appear below.'
                 + actionsTable(pending.pending)
-                + '<div class="ks-actions"><button is="emby-button" type="button" class="raised button-submit" id="ksEnforce"><span>Approve &amp; switch to enforce…</span></button></div></div>'
-            : '<div class="ks-banner warn">Enforce mode is on. <button type="button" class="ks-link-btn" id="ksBackToShadow">Return to shadow mode</button></div>';
+                + '<div class="ks-actions"><button is="emby-button" type="button" class="raised button-submit" id="ksEnforce" title="Applies any planned actions above and turns on automatic Keycloak → Jellyfin sync."><span>Approve &amp; switch to enforce…</span></button></div></div>'
+            : '<div class="ks-banner warn"><strong>Enforce mode is ON</strong> — changes in Keycloak (disabling accounts or removing access roles) apply automatically to linked non-admin users. <button type="button" class="ks-link-btn" id="ksBackToShadow">Return to preview (shadow) mode</button></div>';
 
         const breaker = (pending && pending.circuitBreaker) || (status && status.circuitBreaker);
         $('#ksBreakerBanner').innerHTML = breaker && breaker.tripped
@@ -616,9 +737,11 @@ export default function (view) {
                 + '). <button type="button" class="ks-link-btn" id="ksRepin">Reset state…</button></div>' + $('#ksAlerts').innerHTML;
         }
 
+        const localAdmins = status.localBreakGlassAdmins;
         $('#ksSyncStatus').innerHTML = [
-            'Linked users: <strong>' + escapeHtml(status.linkedUsers) + '</strong> · on Keycloak sign-in: <strong>' + escapeHtml(status.usersOnKeycloak) + '</strong> / ' + escapeHtml(status.totalUsers),
-            'Last reconcile: ' + fmtDate(status.lastReconcileUtc) + (status.lastReconcileError ? ' ' + chip('error', 'bad') + ' ' + escapeHtml(status.lastReconcileError) : ''),
+            'Linked users: <strong>' + escapeHtml(status.linkedUsers) + '</strong> · on Keycloak sign-in: <strong>' + escapeHtml(status.usersOnKeycloak) + '</strong> / ' + escapeHtml(status.totalUsers)
+                + (typeof localAdmins === 'number' ? ' · local break-glass admin(s): <strong>' + escapeHtml(localAdmins) + '</strong>' : ''),
+            'Last sync check: ' + fmtDate(status.lastReconcileUtc) + (status.lastReconcileError ? ' ' + chip('error', 'bad') + ' ' + escapeHtml(status.lastReconcileError) : ''),
             'Last admin events poll: ' + fmtDate(status.lastAdminEventsPollUtc) + (status.lastAdminEventsError ? ' ' + chip('error', 'bad') + ' ' + escapeHtml(status.lastAdminEventsError) : ''),
             'Last webhook: ' + fmtDate(status.lastWebhookUtc),
             status.pendingSeerrCleanups ? 'Seerr cleanups waiting for retry: <strong>' + escapeHtml(status.pendingSeerrCleanups) + '</strong>' : '',
@@ -647,12 +770,17 @@ export default function (view) {
 
         const blockers = (u.link.eligibilityBlockers || []).join('; ');
         const cls = u.eligibility === 'Media-only' ? 'ok' : u.eligibility === 'Protected' ? 'bad' : 'neutral';
-        return '<span title="' + escapeHtml(blockers) + '">' + chip(u.eligibility, cls) + '</span>';
+        const tip = blockers || (u.isAdministrator ? 'Administrators are always protected from outbound Keycloak writes.' : (u.eligibility === 'Media-only' ? 'Eligible for opt-in password sync and Keycloak delete.' : 'Not yet audited; click Sync to check.'));
+        return '<span title="' + escapeHtml(tip) + '">' + chip(u.eligibility, cls) + '</span>';
     }
 
     function seerrCell(u) {
         if (!u.link) {
             return '<span class="ks-muted">—</span>';
+        }
+
+        if (u.isAdministrator) {
+            return '<span class="ks-muted" title="Jellyfin administrators are never changed automatically in Seerr.">admin</span>';
         }
 
         if (u.link.seerrUserId) {
@@ -663,8 +791,12 @@ export default function (view) {
     }
 
     function toggle(u, flag, label) {
-        if (!u.link || u.isAdministrator) {
+        if (!u.link) {
             return '<span class="ks-muted">—</span>';
+        }
+
+        if (u.isAdministrator) {
+            return '<span class="ks-muted" title="Blocked for administrators (manage administrator passwords and accounts directly in Keycloak).">—</span>';
         }
 
         // Protected or not-yet-audited accounts can only have a switch turned OFF; the server re-checks
@@ -672,7 +804,9 @@ export default function (view) {
         const on = !!u.link[flag.charAt(0).toLowerCase() + flag.slice(1)];
         const eligible = u.eligibility === 'Media-only';
         const locked = !eligible && !on;
-        const title = locked ? ' title="Only media-only accounts can use this (' + escapeHtml(u.eligibility) + ')"' : '';
+        const title = locked
+            ? ' title="Only media-only accounts can turn this on (' + escapeHtml(u.eligibility) + ')."'
+            : ' title="' + (flag === 'AllowPasswordSyncToKeycloak' ? 'Push password changes made inside Jellyfin to Keycloak.' : 'Also delete this user in Keycloak if deleted in Jellyfin.') + '"';
         return '<label class="ks-small"' + title + '><input type="checkbox" class="ks-flag" data-flag="' + flag + '"' + (on ? ' checked' : '') + (locked ? ' disabled' : '') + ' /> ' + label + '</label>';
     }
 
@@ -680,16 +814,26 @@ export default function (view) {
         $('#ksUserRows').innerHTML = state.users.map(function (u) {
             const link = u.link;
             const actions = [];
-            if (u.isAdministrator) {
-                actions.push('<span class="ks-muted ks-small">local only</span>');
-            } else if (!link) {
-                actions.push('<button type="button" class="ks-link-btn" data-act="link">Link…</button>');
+            if (!link) {
+                if (u.isAdministrator && u.canLinkToKeycloak === false) {
+                    actions.push('<span class="ks-muted ks-small" title="' + escapeHtml(u.cannotLinkReason || 'At least one enabled administrator must stay on local sign-in.') + '">break-glass admin <span class="ks-help" tabindex="0" title="' + escapeHtml(u.cannotLinkReason || 'At least one enabled administrator must stay on local sign-in.') + '">?</span></span>');
+                } else {
+                    const tip = u.isAdministrator
+                        ? 'Link this administrator to Keycloak for sign-in. Auto-disable, auto-delete, and outbound Keycloak writes stay blocked; another local admin remains break-glass.'
+                        : 'Link this Jellyfin user to an existing Keycloak account (switches them from their local Jellyfin password to their Keycloak password).';
+                    actions.push('<button type="button" class="ks-link-btn" data-act="link" title="' + escapeHtml(tip) + '">Link…</button>');
+                }
             } else {
-                actions.push(u.provider === 'Keycloak'
-                    ? '<button type="button" class="ks-link-btn" data-act="to-local">Use local…</button>'
-                    : '<button type="button" class="ks-link-btn" data-act="to-keycloak">Use Keycloak</button>');
-                actions.push('<button type="button" class="ks-link-btn" data-act="sync">Sync</button>');
-                actions.push('<button type="button" class="ks-link-btn danger" data-act="unlink">Unlink…</button>');
+                if (u.provider === 'Keycloak') {
+                    actions.push('<button type="button" class="ks-link-btn" data-act="to-local" title="Switch back to a local Jellyfin password while keeping the link record.">Use local…</button>');
+                } else if (u.isAdministrator && u.canLinkToKeycloak === false) {
+                    actions.push('<span class="ks-muted ks-small" title="' + escapeHtml(u.cannotLinkReason || '') + '">break-glass</span>');
+                } else {
+                    actions.push('<button type="button" class="ks-link-btn" data-act="to-keycloak" title="Switch sign-in back to Keycloak using the existing link.">Use Keycloak</button>');
+                }
+
+                actions.push('<button type="button" class="ks-link-btn" data-act="sync" title="Check this user against Keycloak right now (roles, enabled state, eligibility).">Sync</button>');
+                actions.push('<button type="button" class="ks-link-btn danger" data-act="unlink" title="Remove the Keycloak link and switch back to a local Jellyfin password.">Unlink…</button>');
             }
 
             return '<tr data-id="' + escapeHtml(u.jellyfinUserId) + '">'
@@ -775,12 +919,16 @@ export default function (view) {
     });
 
     function openLinkModal(user) {
+        const adminNote = user.isAdministrator
+            ? '<div class="ks-banner info ks-small" style="margin-top:.75rem;"><strong>Administrator note:</strong> this account will sign in with Keycloak while automatic disable/delete and outbound Keycloak writes stay permanently blocked. Another enabled local administrator stays on local sign-in as a break-glass fallback.</div>'
+            : '';
         openModal(
             'Link ' + user.username + ' to a Keycloak account',
-            '<div class="ks-actions"><input type="search" class="ks-text-input" id="ksLinkSearch" placeholder="Search Keycloak users" value="' + escapeHtml(user.username) + '" style="flex:1;" />'
+            '<div class="ks-actions"><input type="search" class="ks-text-input" id="ksLinkSearch" placeholder="Search Keycloak users (exact username or email)" value="' + escapeHtml(user.username) + '" style="flex:1;" />'
             + '<button type="button" class="ks-link-btn" id="ksLinkSearchBtn">Search</button></div>'
             + '<div id="ksLinkResults" style="margin-top:.75rem;"></div>'
-            + '<p class="ks-small ks-muted">The user then signs in with the Keycloak password on every client. Their local password stops working.</p>',
+            + '<p class="ks-small ks-muted">Linking switches <strong>' + escapeHtml(user.username) + '</strong> from their local Jellyfin password to their <strong>Keycloak password</strong> on every client. Watch history, favorites, and paired devices stay intact; the old local password stops working.</p>'
+            + adminNote,
             'Link',
             async function () {
                 const picked = $('#ksModalBody').querySelector('input[name="ksLinkPick"]:checked');
@@ -877,15 +1025,50 @@ export default function (view) {
         busy(e.currentTarget, async function () {
             const r = await api('POST', 'KeycloakSync/Reconcile');
             const summary = r.skipped ? 'Skipped: ' + (r.notes || []).join('; ')
-                : (r.shadow ? '[shadow] ' : '') + r.usersExamined + ' users examined, ' + (r.planned || []).length + ' planned, ' + (r.applied || []).length + ' applied.'
+                : (r.shadow ? '[preview] ' : '') + r.usersExamined + ' linked user(s) checked, ' + (r.planned || []).length + ' planned, ' + (r.applied || []).length + ' applied.'
                     + (r.breakerTripped ? ' Circuit breaker tripped.' : '');
             toast(summary + ((r.errors || []).length ? ' Errors: ' + r.errors.join('; ') : ''), (r.errors || []).length > 0 || r.breakerTripped);
-            await refreshUsersTab();
+            await refreshUsersTab(false);
         });
     });
 
+    $('#ksFindMatches').addEventListener('click', function (e) {
+        busy(e.currentTarget, function () { return loadMatches(true); });
+    });
+
+    $('#ksMatchesHost').addEventListener('click', function (e) {
+        const one = e.target.closest('.ks-match-one');
+        if (one) {
+            const jfId = one.getAttribute('data-jf');
+            const match = (state.matches || []).find(function (m) { return m.jellyfinUserId === jfId; });
+            if (match) {
+                confirmAndLinkMatches([match]);
+            }
+
+            return;
+        }
+
+        const btn = e.target.closest('button');
+        if (!btn) {
+            return;
+        }
+
+        if (btn.id === 'ksSelectReady') {
+            $('#ksMatchesHost').querySelectorAll('.ks-match-pick:not(:disabled)').forEach(function (cb) {
+                const match = (state.matches || []).find(function (m) { return m.jellyfinUserId === cb.value; });
+                cb.checked = !!(match && match.readyToSignIn);
+            });
+        } else if (btn.id === 'ksDismissMatches') {
+            $('#ksMatchesHost').innerHTML = '';
+        } else if (btn.id === 'ksLinkSelected') {
+            const pickedIds = Array.prototype.slice.call($('#ksMatchesHost').querySelectorAll('.ks-match-pick:checked')).map(function (cb) { return cb.value; });
+            const selected = (state.matches || []).filter(function (m) { return pickedIds.indexOf(m.jellyfinUserId) >= 0; });
+            confirmAndLinkMatches(selected);
+        }
+    });
+
     $('#ksRefreshUsers').addEventListener('click', function (e) {
-        busy(e.currentTarget, refreshUsersTab);
+        busy(e.currentTarget, function () { return refreshUsersTab(false); });
     });
 
     // Delegated handlers for buttons rendered inside the banners.
@@ -908,9 +1091,9 @@ export default function (view) {
         } else if (target.id === 'ksBackToShadow') {
             busy(target, async function () {
                 await api('POST', 'KeycloakSync/ShadowMode');
-                toast('Shadow mode on.');
+                toast('Preview (shadow) mode on.');
                 await loadConfig();
-                await refreshUsersTab();
+                await refreshUsersTab(false);
             });
         } else if (target.id === 'ksApproveBreaker') {
             const planHash = state.haltedPlanHash;

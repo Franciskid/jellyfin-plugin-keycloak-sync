@@ -267,6 +267,84 @@ public sealed class FinalVerificationFixesTests : IDisposable
         reader.Verify(r => r.SearchUsersAsync("flaky", It.IsAny<bool>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Fact]
+    public async Task FindSuggestedMatches_FindsExactMatches_IncludesHiddenLoginScreenUsers_SkipsExcludedAndLinked_AndReportsReadinessAndBreakGlass()
+    {
+        var francois = UserFactory.Create("francois", keycloakProvider: false, isAdmin: true, isHidden: true);
+        var maman = UserFactory.Create("maman", keycloakProvider: false, isHidden: true);
+        var alreadyLinked = UserFactory.Create("linked-user", keycloakProvider: true);
+        var shareGuest = UserFactory.Create("share-guest1", keycloakProvider: false, isHidden: true);
+        var localOnly = UserFactory.Create("tv-kids", keycloakProvider: false, isHidden: true);
+
+        var links = new LinkStore(_paths.Paths, NullLogger<LinkStore>.Instance);
+        await links.AddAsync(new Jellyfin.Plugin.KeycloakSync.Models.LinkRecord
+        {
+            JellyfinUserId = alreadyLinked.Id,
+            KeycloakSub = "sub-linked",
+            KeycloakUsername = "linked-user",
+            LinkedAtUtc = DateTime.UtcNow
+        }, CancellationToken.None);
+
+        var reader = new Mock<IKeycloakAdminClient>(MockBehavior.Strict);
+        reader.Setup(r => r.SearchUsersAsync("francois", true, 2, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new KeycloakUser { Id = "sub-francois", Username = "francois", Email = "f@example.com", Enabled = true } });
+        reader.Setup(r => r.SearchUsersAsync("maman", true, 2, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new KeycloakUser { Id = "sub-maman", Username = "Maman", Email = "m@example.com", Enabled = true } });
+        reader.Setup(r => r.SearchUsersAsync("tv-kids", true, 2, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Array.Empty<KeycloakUser>());
+
+        var evals = new Dictionary<string, ObservedSubject>
+        {
+            ["sub-francois"] = new()
+            {
+                Evaluation = new GuardEvaluation { Exists = true, RolesKnown = true, HasJellyfinRole = true, Eligible = false }
+            },
+            ["sub-maman"] = new()
+            {
+                Evaluation = new GuardEvaluation { Exists = true, RolesKnown = true, HasJellyfinRole = false, Eligible = true }
+            }
+        };
+
+        // Case 1: francois is the ONLY local admin -> CanLink=false with break-glass reason; maman matches with missing-role warning.
+        // Users with IsHidden=true ("Hide this user from login screens") MUST still be matched; share-* and linked users are skipped.
+        var (matchesOnlyAdmin, checkedCount) = await KeycloakSyncAdminController.FindSuggestedMatchesAsync(
+            new[] { francois, maman, alreadyLinked, shareGuest, localOnly },
+            links,
+            reader.Object,
+            (sub, _) => Task.FromResult(evals[sub]),
+            _ => false,
+            _paths.PluginConfigurationsPath,
+            Plugin.Config,
+            CancellationToken.None);
+
+        Assert.Equal(3, checkedCount);
+        Assert.Equal(2, matchesOnlyAdmin.Count);
+
+        var adminMatch = Assert.Single(matchesOnlyAdmin, m => m.JellyfinUsername == "francois");
+        Assert.True(adminMatch.IsAdministrator);
+        Assert.False(adminMatch.CanLink);
+        Assert.Contains("break-glass", adminMatch.CannotLinkReason!, StringComparison.OrdinalIgnoreCase);
+        Assert.True(adminMatch.ReadyToSignIn);
+
+        var mamanMatch = Assert.Single(matchesOnlyAdmin, m => m.JellyfinUsername == "maman");
+        Assert.True(mamanMatch.CanLink);
+        Assert.False(mamanMatch.ReadyToSignIn);
+        Assert.Contains(mamanMatch.Warnings, w => w.Contains("jellyfin-user", StringComparison.Ordinal));
+
+        // Case 2: another enabled local admin exists -> francois has CanLink=true.
+        var (matchesWithBreakGlass, _) = await KeycloakSyncAdminController.FindSuggestedMatchesAsync(
+            new[] { francois },
+            links,
+            reader.Object,
+            (sub, _) => Task.FromResult(evals[sub]),
+            _ => true,
+            _paths.PluginConfigurationsPath,
+            Plugin.Config,
+            CancellationToken.None);
+
+        Assert.True(Assert.Single(matchesWithBreakGlass).CanLink);
+    }
+
     // ------------------------------------------------------------------ smoke test
 
     [Fact]

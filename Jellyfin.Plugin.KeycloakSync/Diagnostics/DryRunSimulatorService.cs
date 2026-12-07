@@ -178,6 +178,12 @@ public sealed class DryRunSimulatorService
 
         var seerr = new DryRunDecision { Capability = "Seerr Access" };
         seerr.Gates.Add(Gate("Seerr sync configured", _seerr.IsConfigured, _seerr.IsConfigured ? "ok" : "off or missing URL/API key"));
+        var isAdmin = jfUser?.HasPermission(PermissionKind.IsAdministrator) == true;
+        if (isAdmin)
+        {
+            seerr.Gates.Add(Gate(AccessGates.NotAdministratorGate, false, "Jellyfin administrators are never changed automatically by sync"));
+        }
+
         seerr.Gates.Add(Gate("Jellyfin access", login.Gates.Take(loginGateCount).All(g => g.Passed), "requires Jellyfin login gates"));
         seerr.Gates.Add(Gate($"Has '{config.SeerrUserRole}' (effective)", evaluation.HasSeerrRole, evaluation.HasSeerrRole ? "ok" : "missing"));
         result.Decisions.Add(seerr);

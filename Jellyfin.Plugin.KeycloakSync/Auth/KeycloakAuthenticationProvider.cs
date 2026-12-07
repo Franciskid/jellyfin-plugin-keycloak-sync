@@ -24,13 +24,15 @@ namespace Jellyfin.Plugin.KeycloakSync.Auth;
 /// Signs Keycloak-linked Jellyfin users in with Keycloak's Direct Access Grant, so every client
 /// that sends a username and password (TV, mobile, desktop, web, Seerr) keeps working.
 /// <para>
-/// Rules (plan §4.1, P0-2/P0-9): admins never authenticate here; unknown or unlinked names fail
-/// locally with zero Keycloak calls unless JIT is explicitly on; ROPC always uses the linked
-/// Keycloak username refreshed by <c>sub</c>, never the raw typed text; the token is verified
-/// (JWKS signature, <c>iss</c>, <c>azp</c>, <c>typ</c>, <c>exp</c>/<c>nbf</c>, <c>sub</c>, Jellyfin role)
-/// and its refresh token revoked immediately; the result is always the linked Jellyfin user's
-/// current username. This class runs while Jellyfin holds its user lock: it takes no plugin lock
-/// and never writes through <see cref="IUserManager"/>; side effects go to <see cref="BackgroundWorkQueue"/>.
+/// Rules (plan §4.1, P0-2/P0-9): only explicitly linked users on this provider authenticate here
+/// (administrators may be linked only while another enabled local break-glass admin remains, and
+/// their passwords are never changed through Keycloak); unknown or unlinked names fail locally with
+/// zero Keycloak calls unless JIT is explicitly on; ROPC always uses the linked Keycloak username
+/// refreshed by <c>sub</c>, never the raw typed text; the token is verified (JWKS signature,
+/// <c>iss</c>, <c>azp</c>, <c>typ</c>, <c>exp</c>/<c>nbf</c>, <c>sub</c>, Jellyfin role) and its
+/// refresh token revoked immediately; the result is always the linked Jellyfin user's current
+/// username. This class runs while Jellyfin holds its user lock: it takes no plugin lock and never
+/// writes through <see cref="IUserManager"/>; side effects go to <see cref="BackgroundWorkQueue"/>.
 /// </para>
 /// </summary>
 public sealed class KeycloakAuthenticationProvider : IAuthenticationProvider, IRequiresResolvedUser
@@ -206,13 +208,8 @@ public sealed class KeycloakAuthenticationProvider : IAuthenticationProvider, IR
 
     private async Task<ProviderAuthenticationResult> AuthenticateResolvedAsync(string typed, string password, User resolvedUser, string? clientIp, PluginConfiguration config, CancellationToken cancellationToken)
     {
-        // 1-3: local checks before any network call.
-        if (resolvedUser.HasPermission(PermissionKind.IsAdministrator))
-        {
-            _audit.Write("auth.refused", "Administrator accounts never sign in through Keycloak.", "warning", resolvedUser.Id, resolvedUser.Username);
-            throw Refuse("Administrators sign in with their local password.");
-        }
-
+        // 1-3: local checks before any network call. Unlinked or local-provider accounts (including
+        // break-glass administrators) fail locally with zero Keycloak calls.
         if (resolvedUser.HasPermission(PermissionKind.IsDisabled))
         {
             throw Refuse("This account is disabled.");
@@ -318,12 +315,6 @@ public sealed class KeycloakAuthenticationProvider : IAuthenticationProvider, IR
 
     private void EnsureLinkedUserUsable(User user, string typed)
     {
-        if (user.HasPermission(PermissionKind.IsAdministrator))
-        {
-            _audit.Write("auth.refused", $"'{typed}' maps to an administrator; refused.", "warning", user.Id, user.Username);
-            throw Refuse("Administrators sign in with their local password.");
-        }
-
         if (user.HasPermission(PermissionKind.IsDisabled))
         {
             throw Refuse("This account is disabled.");

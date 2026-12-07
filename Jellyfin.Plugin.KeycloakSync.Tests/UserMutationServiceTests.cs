@@ -157,6 +157,46 @@ public sealed class UserMutationServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Link_AndSwitchProvider_AllowAdminOnlyWhenAnotherEnabledLocalAdminRemains()
+    {
+        var admin1 = Seed(UserFactory.Create("francois", keycloakProvider: false, isAdmin: true), OldLocalHash);
+        var mutations = Build();
+
+        // Only enabled local admin -> refused (break-glass required).
+        var refusedAlone = await mutations.LinkAsync(admin1.Id, new KeycloakUser { Id = "sub-francois", Username = "francois", Enabled = true }, false, null, CancellationToken.None);
+        Assert.False(refusedAlone.Success);
+        Assert.Contains("break-glass", refusedAlone.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(_links.GetByJellyfinUserId(admin1.Id));
+
+        // Disabled second local admin does not count as break-glass.
+        var admin2 = Seed(UserFactory.Create("breakglass", keycloakProvider: false, isAdmin: true, isDisabled: true), OldLocalHash);
+        var refusedDisabledSecond = await mutations.LinkAsync(admin1.Id, new KeycloakUser { Id = "sub-francois", Username = "francois", Enabled = true }, false, null, CancellationToken.None);
+        Assert.False(refusedDisabledSecond.Success);
+
+        // Enable second local admin -> linking admin1 now succeeds.
+        _db[admin2.Id].SetPermission(PermissionKind.IsDisabled, false);
+        var linked = await mutations.LinkAsync(admin1.Id, new KeycloakUser { Id = "sub-francois", Username = "francois", Enabled = true }, false, null, CancellationToken.None);
+        Assert.True(linked.Success, linked.Message);
+        Assert.Equal(KeycloakAuthenticationProvider.ProviderId, _db[admin1.Id].AuthenticationProviderId);
+
+        // Linking admin2 must now be refused because admin1 is on Keycloak, leaving admin2 as the last local admin.
+        var refusedSecond = await mutations.LinkAsync(admin2.Id, new KeycloakUser { Id = "sub-bg", Username = "breakglass", Enabled = true }, false, null, CancellationToken.None);
+        Assert.False(refusedSecond.Success);
+        Assert.Contains("break-glass", refusedSecond.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Automatic disable and delete still refuse linked administrators.
+        Assert.False((await mutations.DisableAsync(admin1.Id, "role removed", CancellationToken.None)).Success);
+        Assert.False((await mutations.DeleteAsync(admin1.Id, "kc deleted", false, CancellationToken.None)).Success);
+
+        // Switching admin1 back to local and disabling admin2 blocks switching admin1 back to Keycloak until admin2 is re-enabled.
+        Assert.True((await mutations.SwitchProviderAsync(admin1.Id, toKeycloak: false, CancellationToken.None)).Success);
+        _db[admin2.Id].SetPermission(PermissionKind.IsDisabled, true);
+        Assert.False((await mutations.SwitchProviderAsync(admin1.Id, toKeycloak: true, CancellationToken.None)).Success);
+        _db[admin2.Id].SetPermission(PermissionKind.IsDisabled, false);
+        Assert.True((await mutations.SwitchProviderAsync(admin1.Id, toKeycloak: true, CancellationToken.None)).Success);
+    }
+
+    [Fact]
     public async Task CreateLockedUser_IsDisabledWithAnUnusableHashInItsFirstWrite_AndReturnsTheFreshEntity()
     {
         _users.Setup(u => u.CreateUserAsync(It.IsAny<string>())).Returns((string name) =>

@@ -45,14 +45,19 @@ public static class AccessGates
         var isAdmin = jfUser?.HasPermission(PermissionKind.IsAdministrator) == true;
         var isDisabled = jfUser?.HasPermission(PermissionKind.IsDisabled) == true;
         var onProvider = jfUser is not null && string.Equals(jfUser.AuthenticationProviderId, KeycloakAuthenticationProvider.ProviderId, StringComparison.Ordinal);
-        return new[]
+        var gates = new List<AccessGate>
         {
-            new AccessGate("Jellyfin user linked", link is not null && jfUser is not null, jfUser is null ? "no linked Jellyfin user" : jfUser.Username),
-            new AccessGate("Not a Jellyfin administrator", !isAdmin, isAdmin ? "administrators always use local sign-in" : "ok"),
-            new AccessGate("Not disabled in Jellyfin", !isDisabled, isDisabled ? (link?.DisabledByPlugin == true ? "disabled by Keycloak Sync: " + link.DisabledReason : "locked by Jellyfin or an administrator") : "ok"),
-            new AccessGate("On the Keycloak provider", onProvider, onProvider ? "ok" : "user signs in locally"),
-            new AccessGate("Inbound enforcement active", link?.InboundSuspended != true, link?.InboundSuspended == true ? "suspended: " + link.InboundSuspendedReason : "ok")
+            new("Jellyfin user linked", link is not null && jfUser is not null, jfUser is null ? "no linked Jellyfin user" : jfUser.Username),
+            new("Not disabled in Jellyfin", !isDisabled, isDisabled ? (link?.DisabledByPlugin == true ? "disabled by Keycloak Sync: " + link.DisabledReason : "locked by Jellyfin or an administrator") : "ok"),
+            new("On the Keycloak provider", onProvider, onProvider ? "ok" : "user signs in locally"),
+            new("Inbound enforcement active", link?.InboundSuspended != true, link?.InboundSuspended == true ? "suspended: " + link.InboundSuspendedReason : "ok")
         };
+        if (isAdmin)
+        {
+            gates.Add(new AccessGate("Administrator safeguards", true, "sign-in allowed when linked with another local break-glass admin; auto-disable/delete and outbound Keycloak writes stay blocked"));
+        }
+
+        return gates;
     }
 
     /// <summary>Gates evaluated against Keycloak on sign-in.</summary>

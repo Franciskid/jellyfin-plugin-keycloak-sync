@@ -644,19 +644,28 @@ public sealed class InboundSyncService
         };
 
         GuardEvaluation? evaluation = null;
-        if (!input.IsAdministrator && !link.InboundSuspended)
+        if (!link.InboundSuspended)
         {
             try
             {
                 // One observation per subject per cycle: lookup and audit come from the same read.
+                // Linked administrators are observed to keep dashboard status (roles, enabled state) fresh,
+                // while InboundSyncPlanner.Plan still refuses every automatic disable, delete or Seerr change.
                 var observed = await _guard.EvaluateObservedAsync(link.KeycloakSub, snapshot.Reader, cancellationToken).ConfigureAwait(false);
                 input.LookupStatus = observed.Lookup.Status;
                 input.KeycloakUser = observed.Lookup.User;
                 if (observed.Lookup.Status is KeycloakLookupStatus.Error or KeycloakLookupStatus.OtherNotFound)
                 {
-                    // A real cycle error: Admin Events must not advance their cursor past this subject.
                     var detail = observed.Lookup.Error ?? (observed.Lookup.HttpStatus is { } code ? "HTTP " + code : observed.Lookup.Status.ToString());
-                    result.Errors.Add($"{jfUser.Username}: Keycloak lookup was indeterminate ({observed.Lookup.Status}: {detail}).");
+                    if (input.IsAdministrator)
+                    {
+                        result.Notes.Add($"{jfUser.Username}: administrator metadata lookup skipped ({observed.Lookup.Status}: {detail}).");
+                    }
+                    else
+                    {
+                        // A real cycle error: Admin Events must not advance their cursor past this subject.
+                        result.Errors.Add($"{jfUser.Username}: Keycloak lookup was indeterminate ({observed.Lookup.Status}: {detail}).");
+                    }
                 }
 
                 if (observed.Lookup.Status == KeycloakLookupStatus.Found)
@@ -666,7 +675,14 @@ public sealed class InboundSyncService
                     {
                         // Unknown roles must never read as "role removed".
                         input.LookupStatus = KeycloakLookupStatus.Error;
-                        result.Errors.Add($"{jfUser.Username}: roles could not be read ({string.Join("; ", evaluation.Blockers)}).");
+                        if (input.IsAdministrator)
+                        {
+                            result.Notes.Add($"{jfUser.Username}: administrator roles could not be read ({string.Join("; ", evaluation.Blockers)}).");
+                        }
+                        else
+                        {
+                            result.Errors.Add($"{jfUser.Username}: roles could not be read ({string.Join("; ", evaluation.Blockers)}).");
+                        }
                     }
                     else
                     {
@@ -678,7 +694,14 @@ public sealed class InboundSyncService
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 input.LookupStatus = KeycloakLookupStatus.Error;
-                result.Errors.Add($"{jfUser.Username}: {ex.Message}");
+                if (input.IsAdministrator)
+                {
+                    result.Notes.Add($"{jfUser.Username}: administrator metadata lookup failed ({ex.Message}).");
+                }
+                else
+                {
+                    result.Errors.Add($"{jfUser.Username}: {ex.Message}");
+                }
             }
         }
 

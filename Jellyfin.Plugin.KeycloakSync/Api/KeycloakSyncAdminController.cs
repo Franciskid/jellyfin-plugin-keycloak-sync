@@ -102,6 +102,61 @@ public sealed class UserMatrixRow
 
     /// <summary>Gets or sets the eligibility badge (Media-only, Protected, Unknown, Not linked).</summary>
     public string Eligibility { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets a value indicating whether this user may currently be linked or switched to Keycloak sign-in.</summary>
+    public bool CanLinkToKeycloak { get; set; } = true;
+
+    /// <summary>Gets or sets why linking or switching to Keycloak is blocked, if any.</summary>
+    public string? CannotLinkReason { get; set; }
+}
+
+/// <summary>An unlinked Jellyfin user whose username matches an existing unlinked Keycloak account.</summary>
+public sealed class SuggestedMatchRow
+{
+    /// <summary>Gets or sets the Jellyfin user id.</summary>
+    public Guid JellyfinUserId { get; set; }
+
+    /// <summary>Gets or sets the Jellyfin username.</summary>
+    public string JellyfinUsername { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets a value indicating whether the Jellyfin user is an administrator.</summary>
+    public bool IsAdministrator { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether this user may currently be linked to Keycloak.</summary>
+    public bool CanLink { get; set; } = true;
+
+    /// <summary>Gets or sets why linking is blocked, if any.</summary>
+    public string? CannotLinkReason { get; set; }
+
+    /// <summary>Gets or sets the matching Keycloak user id (<c>sub</c>).</summary>
+    public string KeycloakSub { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the matching Keycloak username.</summary>
+    public string KeycloakUsername { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the matching Keycloak email.</summary>
+    public string? KeycloakEmail { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the Keycloak user is enabled.</summary>
+    public bool KeycloakEnabled { get; set; }
+
+    /// <summary>Gets or sets whether the Keycloak user holds the Jellyfin access role (null when unknown).</summary>
+    public bool? HasJellyfinRole { get; set; }
+
+    /// <summary>Gets or sets whether the Keycloak user holds the Seerr access role (null when unknown).</summary>
+    public bool? HasSeerrRole { get; set; }
+
+    /// <summary>Gets or sets any pending required actions in Keycloak.</summary>
+    public List<string> PendingRequiredActions { get; set; } = new();
+
+    /// <summary>Gets or sets the eligibility badge (<c>Media-only</c>, <c>Protected</c>, <c>Unknown</c>).</summary>
+    public string Eligibility { get; set; } = "Unknown";
+
+    /// <summary>Gets or sets a value indicating whether the Keycloak account is ready for immediate sign-in.</summary>
+    public bool ReadyToSignIn { get; set; }
+
+    /// <summary>Gets or sets human-readable warnings when the Keycloak account is not yet ready for sign-in.</summary>
+    public List<string> Warnings { get; set; } = new();
 }
 
 /// <summary>
@@ -143,6 +198,7 @@ public class KeycloakSyncAdminController : ControllerBase
     private readonly HealthCheckService _health;
     private readonly DryRunSimulatorService _dryRun;
     private readonly SmokeTestService _smoke;
+    private readonly KeycloakSyncPaths _paths;
 
     /// <summary>Initializes a new instance of the <see cref="KeycloakSyncAdminController"/> class.</summary>
     /// <param name="userManager">User manager.</param>
@@ -162,6 +218,7 @@ public class KeycloakSyncAdminController : ControllerBase
     /// <param name="health">Health check.</param>
     /// <param name="dryRun">Dry-run simulator.</param>
     /// <param name="smoke">Smoke test.</param>
+    /// <param name="paths">Plugin paths.</param>
     public KeycloakSyncAdminController(
         IUserManager userManager,
         SecretStore secrets,
@@ -179,7 +236,8 @@ public class KeycloakSyncAdminController : ControllerBase
         InboundSyncService inbound,
         HealthCheckService health,
         DryRunSimulatorService dryRun,
-        SmokeTestService smoke)
+        SmokeTestService smoke,
+        KeycloakSyncPaths paths)
     {
         _userManager = userManager;
         _secrets = secrets;
@@ -198,6 +256,7 @@ public class KeycloakSyncAdminController : ControllerBase
         _health = health;
         _dryRun = dryRun;
         _smoke = smoke;
+        _paths = paths;
     }
 
     /// <summary>Overall status for the dashboard header.</summary>
@@ -221,6 +280,7 @@ public class KeycloakSyncAdminController : ControllerBase
             linkedUsers = _links.All.Count,
             usersOnKeycloak = users.Count(u => IsOurs(u)),
             totalUsers = users.Count,
+            localBreakGlassAdmins = users.Count(u => u.HasPermission(PermissionKind.IsAdministrator) && !u.HasPermission(PermissionKind.IsDisabled) && !IsOurs(u)),
             pinnedIssuer = state.PinnedIssuer,
             lastReconcileUtc = state.LastReconcileUtc,
             lastReconcileError = state.LastReconcileError,
@@ -411,6 +471,43 @@ public class KeycloakSyncAdminController : ControllerBase
             .Select(BuildRow)
             .ToList();
         return Ok(rows);
+    }
+
+    /// <summary>Finds unlinked Jellyfin users whose username matches an existing unlinked Keycloak account (read-only).</summary>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>Suggested matches with their Keycloak readiness.</returns>
+    [HttpGet("Matches")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult> GetSuggestedMatches(CancellationToken cancellationToken)
+    {
+        NoStore();
+        var config = Plugin.Config;
+        if (string.IsNullOrWhiteSpace(config.KeycloakPublicUrl) || string.IsNullOrWhiteSpace(config.Realm))
+        {
+            return Ok(new { matches = Array.Empty<SuggestedMatchRow>(), checkedUsers = 0, localBreakGlassAdmins = 0 });
+        }
+
+        try
+        {
+            var reader = await _router.GetReaderAsync(cancellationToken).ConfigureAwait(false);
+            var allUsers = _userManager.GetUsers().OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase).ToList();
+            var localAdmins = allUsers.Count(u => u.HasPermission(PermissionKind.IsAdministrator) && !u.HasPermission(PermissionKind.IsDisabled) && !IsOurs(u));
+            var (matches, checkedUsers) = await FindSuggestedMatchesAsync(
+                allUsers,
+                _links,
+                reader,
+                (sub, ct) => _guard.EvaluateObservedAsync(sub, reader, ct),
+                id => _mutations.AnotherEnabledLocalAdminRemains(id),
+                _paths.PluginConfigurationsPath,
+                config,
+                cancellationToken).ConfigureAwait(false);
+
+            return Ok(new { matches, checkedUsers, localBreakGlassAdmins = localAdmins });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return Ok(new { matches = Array.Empty<SuggestedMatchRow>(), checkedUsers = 0, localBreakGlassAdmins = 0, error = ex.Message });
+        }
     }
 
     /// <summary>Searches Keycloak users (for linking).</summary>
@@ -781,17 +878,176 @@ public class KeycloakSyncAdminController : ControllerBase
             null => "Unknown"
         };
 
+        var isAdmin = user.HasPermission(PermissionKind.IsAdministrator);
+        var canLink = !isAdmin || _mutations.AnotherEnabledLocalAdminRemains(user.Id);
+        var cannotLinkReason = canLink ? null : "At least one enabled administrator must stay on local sign-in (break-glass). Create or enable another local administrator first.";
+
         return new UserMatrixRow
         {
             JellyfinUserId = user.Id,
             Username = user.Username,
-            IsAdministrator = user.HasPermission(PermissionKind.IsAdministrator),
+            IsAdministrator = isAdmin,
             Provider = provider,
             ProviderId = providerId,
             Status = status,
             Link = link,
-            Eligibility = eligibility
+            Eligibility = eligibility,
+            CanLinkToKeycloak = canLink,
+            CannotLinkReason = cannotLinkReason
         };
+    }
+
+    /// <summary>
+    /// Scans unlinked Jellyfin users (excluding ShareLinks/prefix-excluded guests; keeping normal users
+    /// with "Hide this user from login screens" enabled) for exact case-insensitive username matches in
+    /// Keycloak. Read-only; never links anything automatically.
+    /// </summary>
+    /// <param name="allUsers">All Jellyfin users.</param>
+    /// <param name="links">Existing links.</param>
+    /// <param name="reader">Keycloak reader.</param>
+    /// <param name="evaluateObserved">Role/eligibility observer for non-Guard readers.</param>
+    /// <param name="anotherLocalAdminRemains">Checks whether another enabled local admin remains for a given admin user id.</param>
+    /// <param name="pluginConfigurationsPath">Jellyfin plugin configuration folder (for ShareLinks prefix).</param>
+    /// <param name="config">Plugin configuration.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The suggested matches and number of unlinked users inspected.</returns>
+    internal static async Task<(List<SuggestedMatchRow> Matches, int CheckedUsers)> FindSuggestedMatchesAsync(
+        IReadOnlyList<User> allUsers,
+        LinkStore links,
+        IKeycloakAdminClient reader,
+        Func<string, CancellationToken, Task<ObservedSubject>> evaluateObserved,
+        Func<Guid, bool> anotherLocalAdminRemains,
+        string pluginConfigurationsPath,
+        Configuration.PluginConfiguration config,
+        CancellationToken cancellationToken)
+    {
+        var matches = new List<SuggestedMatchRow>();
+        var checkedUsers = 0;
+        var excludedPrefixes = new[] { JellyfinUserEventConsumer.ReadShareLinksPrefix(pluginConfigurationsPath) }
+            .Concat(config.ExcludedUsernamePrefixes ?? Array.Empty<string>())
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => p.Trim())
+            .ToList();
+
+        foreach (var jfUser in allUsers)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (checkedUsers >= 200)
+            {
+                break;
+            }
+
+            if (links.GetByJellyfinUserId(jfUser.Id) is not null)
+            {
+                continue;
+            }
+
+            if (excludedPrefixes.Any(p => jfUser.Username.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            checkedUsers++;
+
+            KeycloakUser? kcUser = null;
+            bool? hasJellyfinRole = null;
+            bool? hasSeerrRole = null;
+            string eligibility = "Unknown";
+            bool rolesChecked = false;
+
+            if (reader is GuardSpiKeycloakAdminClient guardClient)
+            {
+                var verdict = await guardClient.LookupByAsync("username", jfUser.Username, cancellationToken).ConfigureAwait(false);
+                if (verdict is not null && string.Equals(verdict.User.Username, jfUser.Username, StringComparison.OrdinalIgnoreCase))
+                {
+                    kcUser = verdict.User;
+                    hasJellyfinRole = verdict.EffectiveRealmRoles.Contains(config.JellyfinUserRole, StringComparer.Ordinal);
+                    hasSeerrRole = verdict.EffectiveRealmRoles.Contains(config.SeerrUserRole, StringComparer.Ordinal);
+                    eligibility = verdict.Eligible ? "Media-only" : "Protected";
+                    rolesChecked = true;
+                }
+            }
+            else
+            {
+                var found = await reader.SearchUsersAsync(jfUser.Username, true, 2, cancellationToken).ConfigureAwait(false);
+                var exact = found.Where(u => string.Equals(u.Username, jfUser.Username, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (exact.Count == 1)
+                {
+                    kcUser = exact[0];
+                    try
+                    {
+                        var observed = await evaluateObserved(kcUser.Id, cancellationToken).ConfigureAwait(false);
+                        if (observed.Evaluation.RolesKnown)
+                        {
+                            hasJellyfinRole = observed.Evaluation.HasJellyfinRole;
+                            hasSeerrRole = observed.Evaluation.HasSeerrRole;
+                            rolesChecked = true;
+                        }
+
+                        if (!observed.Evaluation.Indeterminate)
+                        {
+                            eligibility = observed.Evaluation.Eligible ? "Media-only" : "Protected";
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // Leave role readiness unknown so the UI notes it clearly.
+                        _ = ex;
+                    }
+                }
+            }
+
+            if (kcUser is null
+                || !string.IsNullOrEmpty(kcUser.ServiceAccountClientId)
+                || links.GetBySub(kcUser.Id) is not null)
+            {
+                continue;
+            }
+
+            var isAdmin = jfUser.HasPermission(PermissionKind.IsAdministrator);
+            var canLink = !isAdmin || anotherLocalAdminRemains(jfUser.Id);
+            var pendingActions = kcUser.RequiredActions?.Where(a => !string.IsNullOrWhiteSpace(a)).ToList() ?? new List<string>();
+            var warnings = new List<string>();
+            if (!kcUser.Enabled)
+            {
+                warnings.Add("Account is disabled in Keycloak.");
+            }
+
+            if (rolesChecked && hasJellyfinRole == false)
+            {
+                warnings.Add($"Missing the '{config.JellyfinUserRole}' role in Keycloak (grant it in Keycloak before they sign in).");
+            }
+            else if (!rolesChecked)
+            {
+                warnings.Add("Keycloak roles could not be checked; verify the '" + config.JellyfinUserRole + "' role before linking.");
+            }
+
+            if (pendingActions.Count > 0)
+            {
+                warnings.Add("Pending Keycloak required actions: " + string.Join(", ", pendingActions) + " (user must finish them in a browser first).");
+            }
+
+            matches.Add(new SuggestedMatchRow
+            {
+                JellyfinUserId = jfUser.Id,
+                JellyfinUsername = jfUser.Username,
+                IsAdministrator = isAdmin,
+                CanLink = canLink,
+                CannotLinkReason = canLink ? null : "At least one enabled administrator must stay on local sign-in (break-glass).",
+                KeycloakSub = kcUser.Id,
+                KeycloakUsername = kcUser.Username,
+                KeycloakEmail = kcUser.Email,
+                KeycloakEnabled = kcUser.Enabled,
+                HasJellyfinRole = hasJellyfinRole,
+                HasSeerrRole = hasSeerrRole,
+                PendingRequiredActions = pendingActions,
+                Eligibility = isAdmin ? "Protected" : eligibility,
+                ReadyToSignIn = kcUser.Enabled && hasJellyfinRole == true && pendingActions.Count == 0,
+                Warnings = warnings
+            });
+        }
+
+        return (matches, checkedUsers);
     }
 
     /// <summary>

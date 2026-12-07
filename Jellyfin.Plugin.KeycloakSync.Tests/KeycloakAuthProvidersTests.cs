@@ -48,21 +48,30 @@ public sealed class KeycloakAuthProvidersTests : IDisposable
     }
 
     [Fact]
-    public async Task Authenticate_RefusesAdministrator_WithZeroHttpCalls()
+    public async Task Authenticate_UnlinkedOrLocalAdminRefusedWithZeroCalls_LinkedAdminSignsIn_AndChangePasswordAlwaysRefused()
     {
-        var admin = UserFactory.Create("admin", keycloakProvider: true, isAdmin: true);
-        var (provider, handler, links, users) = BuildProvider();
-        users.Setup(u => u.GetUserById(admin.Id)).Returns(admin);
-        await links.AddAsync(new LinkRecord { JellyfinUserId = admin.Id, KeycloakSub = "sub-admin", KeycloakUsername = "admin" }, CancellationToken.None);
+        var localAdmin = UserFactory.Create("local-admin", keycloakProvider: false, isAdmin: true);
+        var linkedAdmin = UserFactory.Create("francois", keycloakProvider: true, isAdmin: true);
+        var (provider, handler, links, users) = BuildProvider(onToken: () =>
+        {
+            var token = _jwt.SignRs256(JwtTestHelper.DefaultPayload(_time.GetUtcNow(), sub: "sub-francois", username: "francois", realmRoles: new[] { "jellyfin-user" }));
+            return StubHttpMessageHandler.Json(new { access_token = token, refresh_token = "rt-admin" });
+        });
+        users.Setup(u => u.GetUserById(localAdmin.Id)).Returns(localAdmin);
+        users.Setup(u => u.GetUserById(linkedAdmin.Id)).Returns(linkedAdmin);
+        await links.AddAsync(new LinkRecord { JellyfinUserId = linkedAdmin.Id, KeycloakSub = "sub-francois", KeycloakUsername = "francois" }, CancellationToken.None);
 
-        // Resolved admin
-        await Assert.ThrowsAsync<AuthenticationException>(() => provider.Authenticate("admin", "secret", admin));
-        // Unresolved lookup mapping to linked admin
-        await Assert.ThrowsAsync<AuthenticationException>(() => provider.Authenticate("admin", "secret", null));
-        // ChangePassword on admin
-        await Assert.ThrowsAsync<InvalidOperationException>(() => provider.ChangePassword(admin, "newpass"));
-
+        // Local/unlinked admin: refused locally with ZERO HTTP calls.
+        await Assert.ThrowsAsync<AuthenticationException>(() => provider.Authenticate("local-admin", "secret", localAdmin));
+        // ChangePassword on ANY admin (even linked): always refused with ZERO HTTP calls.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => provider.ChangePassword(localAdmin, "newpass"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => provider.ChangePassword(linkedAdmin, "newpass"));
         Assert.Equal(0, handler.RequestCount);
+
+        // Explicitly linked admin on the Keycloak provider: allowed to sign in via Keycloak (session revoked).
+        var result = await provider.Authenticate("francois", "secret", linkedAdmin);
+        Assert.Equal("francois", result.Username);
+        Assert.Contains(handler.Requests, r => r.Uri.AbsolutePath.EndsWith("/protocol/openid-connect/logout", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -398,6 +407,11 @@ public sealed class KeycloakAuthProvidersTests : IDisposable
             if (path.EndsWith("/admin/realms/media/users/sub-alice", StringComparison.Ordinal))
             {
                 return onLookupAlice?.Invoke() ?? StubHttpMessageHandler.Json(new KeycloakUser { Id = "sub-alice", Username = "kc-alice", Enabled = true });
+            }
+
+            if (path.EndsWith("/admin/realms/media/users/sub-francois", StringComparison.Ordinal))
+            {
+                return StubHttpMessageHandler.Json(new KeycloakUser { Id = "sub-francois", Username = "francois", Enabled = true });
             }
 
             if (enableMediaOnlyReadEndpoints)

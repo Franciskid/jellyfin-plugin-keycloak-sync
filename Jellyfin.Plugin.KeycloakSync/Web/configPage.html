@@ -47,6 +47,10 @@
         #KeycloakSyncConfigPage .ks-toast.error { background: #a33; }
         #KeycloakSyncConfigPage .ks-toast[hidden] { display: none; }
         #KeycloakSyncConfigPage .ks-text-input { width: 100%; box-sizing: border-box; padding: .5rem; border-radius: .25rem; border: 1px solid rgba(127,127,127,.4); background: rgba(127,127,127,.1); color: inherit; font: inherit; }
+        #KeycloakSyncConfigPage .ks-help { display: inline-flex; align-items: center; justify-content: center; width: 1.05rem; height: 1.05rem; margin-left: .25rem; border-radius: 50%; border: 1px solid rgba(127,127,127,.55); font-size: .72em; font-weight: 700; opacity: .75; cursor: help; vertical-align: middle; line-height: 1; }
+        #KeycloakSyncConfigPage .ks-help:hover, #KeycloakSyncConfigPage .ks-help:focus { opacity: 1; border-color: #00a4dc; color: #00a4dc; outline: none; }
+        #KeycloakSyncConfigPage .ks-box { padding: .85rem 1rem; border-radius: .4rem; margin-bottom: 1.25rem; border: 1px solid rgba(127,127,127,.3); background: rgba(127,127,127,.06); }
+        #KeycloakSyncConfigPage .ks-box h4 { margin: 0 0 .4rem; }
         @media (max-width: 40rem) {
             #KeycloakSyncConfigPage .ks-secret-row { grid-template-columns: 1fr; }
         }
@@ -55,7 +59,7 @@
     <div data-role="content">
         <div class="content-primary">
             <h2 class="sectionTitle">Keycloak Sync</h2>
-            <p class="ks-muted">Sign in with Keycloak accounts on every Jellyfin client. Administrators always keep local sign-in.</p>
+            <p class="ks-muted">Sign in to Jellyfin with Keycloak passwords on every client (TV, mobile, web, Seerr). Linking an existing Jellyfin user switches them from their local Jellyfin password to their Keycloak password while keeping watch history and paired devices. At least one enabled administrator always stays on local sign-in as a break-glass fallback.</p>
             <div id="ksStatusBanner"></div>
 
             <div class="ks-tabs" role="tablist">
@@ -167,7 +171,7 @@
                     </div>
 
                     <div class="ks-section">
-                        <h3>5. Keycloak → Jellyfin sync</h3>
+                        <h3>5. Automatic sync (Keycloak → Jellyfin)</h3>
                         <div id="ksShadowNotice"></div>
                         <div class="checkboxContainer">
                             <label><input is="emby-checkbox" type="checkbox" data-cfg="EnableInboundSync" /><span>Sync account state from Keycloak (disable, re-enable, delete)</span></label>
@@ -261,6 +265,7 @@
 
                 <div class="ks-section">
                     <h3>Test a user (dry run, zero changes)</h3>
+                    <p class="ks-muted ks-small">Simulates every rule for one account — Jellyfin sign-in, Seerr access, password sync, and Keycloak deletion — without changing any account.</p>
                     <div class="ks-grid">
                         <div class="inputContainer"><input is="emby-input" type="text" id="ksDryKeycloak" label="Keycloak username, email or id" autocomplete="off" /></div>
                         <div class="selectContainer">
@@ -294,19 +299,32 @@
                     <h3>Sync status</h3>
                     <div id="ksSyncStatus" class="ks-small"></div>
                     <div class="ks-actions">
-                        <button is="emby-button" type="button" class="raised" id="ksReconcile"><span>Reconcile now</span></button>
-                        <button is="emby-button" type="button" class="raised" id="ksCreateMedia"><span>Create media user…</span></button>
-                        <button is="emby-button" type="button" class="raised" id="ksRefreshUsers"><span>Refresh</span></button>
+                        <button is="emby-button" type="button" class="raised" id="ksReconcile" title="Checks every already-linked user against Keycloak for disabled accounts or role changes (jellyfin-user, seerr-user). Never creates or auto-links unlinked users. In Preview mode, planned changes are only listed above."><span>Check &amp; sync linked users</span></button>
+                        <button is="emby-button" type="button" class="raised" id="ksFindMatches" title="Scans unlinked Jellyfin users to find matching Keycloak usernames so you can choose which ones to link (switching them to their Keycloak password) or leave separate."><span>Find matching accounts</span></button>
+                        <button is="emby-button" type="button" class="raised" id="ksCreateMedia" title="Creates a brand-new media-only account in Keycloak and Jellyfin at the same time and links them immediately."><span>Create media user…</span></button>
+                        <button is="emby-button" type="button" class="raised" id="ksRefreshUsers" title="Reloads status, suggested matches, users, and audit log."><span>Refresh</span></button>
                     </div>
+                    <p class="ks-small ks-muted" style="margin:.5rem 0 0;"><strong>Check &amp; sync linked users</strong> only checks accounts that are already linked (it never links or creates users automatically). Use <strong>Find matching accounts</strong> to match existing Jellyfin and Keycloak users with the same name.</p>
                 </div>
+
+                <div id="ksMatchesHost"></div>
 
                 <div class="ks-section">
                     <h3>Users</h3>
+                    <p class="ks-small ks-muted" style="margin:0 0 .6rem;">Passwords cannot be compared or copied between Jellyfin and Keycloak. <strong>Unlinked</strong> users keep their local Jellyfin password; <strong>linked</strong> users sign in with their Keycloak password (watch history and paired devices stay intact).</p>
                     <div class="ks-table-wrap">
                         <table class="ks-table">
                             <thead>
                             <tr>
-                                <th>User</th><th>Sign-in</th><th>Status</th><th>Keycloak account</th><th>Eligibility</th><th>Seerr</th><th>Password sync</th><th>Keycloak delete</th><th>Actions</th>
+                                <th>User</th>
+                                <th>Sign-in <span class="ks-help" tabindex="0" title="Which password Jellyfin checks when this user signs in: Local (Jellyfin's own password) or Keycloak (their Keycloak password).">?</span></th>
+                                <th>Status <span class="ks-help" tabindex="0" title="Active, Disabled by Plugin (Keycloak access removed), or Locked by Jellyfin (disabled manually in Jellyfin — never re-enabled automatically).">?</span></th>
+                                <th>Keycloak account <span class="ks-help" tabindex="0" title="The Keycloak account bound to this Jellyfin profile (matched by immutable UUID). Unlinked users keep a separate local Jellyfin password.">?</span></th>
+                                <th>Eligibility <span class="ks-help" tabindex="0" title="Media-only: holds only media roles/groups in Keycloak and may opt in to password sync or delete. Protected: holds other homelab roles or is an administrator, so Jellyfin can never modify their Keycloak account.">?</span></th>
+                                <th>Seerr <span class="ks-help" tabindex="0" title="Linked Seerr user ID synced from the seerr-user role in Keycloak. Administrators are never modified automatically.">?</span></th>
+                                <th>Password sync <span class="ks-help" tabindex="0" title="Opt-in: when checked for a media-only user, changing their password inside Jellyfin also updates it in Keycloak. Off by default and blocked for admins and protected accounts.">?</span></th>
+                                <th>Keycloak delete <span class="ks-help" tabindex="0" title="Opt-in: when checked for a media-only user, deleting the user in Jellyfin also deletes their Keycloak account. Off by default and blocked for admins and protected accounts.">?</span></th>
+                                <th>Actions <span class="ks-help" tabindex="0" title="Link: switch to Keycloak password · Sync: check this user against Keycloak now · Use local: switch back to a local Jellyfin password (keeps link) · Unlink: switch back to local password and remove link.">?</span></th>
                             </tr>
                             </thead>
                             <tbody id="ksUserRows"></tbody>

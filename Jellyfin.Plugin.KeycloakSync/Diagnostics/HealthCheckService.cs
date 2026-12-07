@@ -621,11 +621,13 @@ public sealed class HealthCheckService
         var localAdmins = users.Count(u => u.HasPermission(PermissionKind.IsAdministrator) && !u.HasPermission(PermissionKind.IsDisabled)
             && !string.Equals(u.AuthenticationProviderId, KeycloakAuthenticationProvider.ProviderId, StringComparison.Ordinal));
 
-        items.Add(Item("admin-isolation", "Jellyfin", "Admin isolation", adminsOnKeycloak.Count == 0 && localAdmins > 0 ? HealthStatus.Pass : HealthStatus.Fail,
-            adminsOnKeycloak.Count == 0
-                ? $"{localAdmins} enabled administrator(s) on local sign-in (break-glass)."
-                : "Administrators on the Keycloak provider (always refused): " + string.Join(", ", adminsOnKeycloak),
-            adminsOnKeycloak.Count == 0 ? null : "Switch these administrators back to local sign-in in Users."));
+        items.Add(Item("admin-isolation", "Jellyfin", "Admin break-glass protection", localAdmins > 0 ? HealthStatus.Pass : HealthStatus.Fail,
+            localAdmins > 0
+                ? (adminsOnKeycloak.Count == 0
+                    ? $"{localAdmins} enabled administrator(s) on local sign-in (break-glass)."
+                    : $"{localAdmins} enabled local break-glass administrator(s); {adminsOnKeycloak.Count} linked administrator(s) on Keycloak sign-in ({string.Join(", ", adminsOnKeycloak)}) — auto-disable, auto-delete and outbound writes stay blocked.")
+                : "No enabled local break-glass administrator remains! Administrators on Keycloak sign-in: " + (adminsOnKeycloak.Count == 0 ? "none" : string.Join(", ", adminsOnKeycloak)),
+            localAdmins > 0 ? null : "Create or enable a local administrator, or switch one administrator back to local sign-in in Users & Sync so a Keycloak outage cannot lock you out."));
         if (unlinkedOnKeycloak.Count > 0)
         {
             items.Add(Item("unlinked", "Jellyfin", "Users on Keycloak sign-in without a link", HealthStatus.Warn,
