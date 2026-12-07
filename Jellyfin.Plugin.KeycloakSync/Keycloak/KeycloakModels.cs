@@ -292,6 +292,28 @@ public sealed class KeycloakUserLookup
     public GuardSpiVerdict? GuardVerdict { get; set; }
 }
 
+/// <summary>
+/// A parsed PBKDF2 password hash migrated from Jellyfin to Keycloak on new media-user creation.
+/// Never logged or exposed by <see cref="ToString"/>.
+/// </summary>
+public sealed class ImportedPasswordHash
+{
+    /// <summary>Gets or sets the Keycloak PBKDF2 algorithm id (<c>pbkdf2-sha512</c>, <c>pbkdf2-sha256</c>, or <c>pbkdf2</c>).</summary>
+    public string Algorithm { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the PBKDF2 iteration count.</summary>
+    public int Iterations { get; set; }
+
+    /// <summary>Gets or sets the Base64-encoded raw salt bytes.</summary>
+    public string SaltBase64 { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the Base64-encoded raw digest bytes.</summary>
+    public string HashBase64 { get; set; } = string.Empty;
+
+    /// <inheritdoc />
+    public override string ToString() => $"ImportedPasswordHash({Algorithm}, iterations={Iterations}, [redacted])";
+}
+
 /// <summary>Request to create a media-only Keycloak user.</summary>
 public sealed class CreateKeycloakUserRequest
 {
@@ -309,6 +331,12 @@ public sealed class CreateKeycloakUserRequest
 
     /// <summary>Gets or sets the initial password (non-temporary; required actions would block sign-in).</summary>
     public string? Password { get; set; }
+
+    /// <summary>
+    /// Gets or sets an imported PBKDF2 password hash migrated from an existing Jellyfin user
+    /// (Guard SPI only; mutually exclusive with <see cref="Password"/> and <see cref="SendUpdatePasswordEmail"/>).
+    /// </summary>
+    public ImportedPasswordHash? PasswordHash { get; set; }
 
     /// <summary>Gets or sets the realm roles to grant.</summary>
     public List<string> RealmRoles { get; set; } = new();
@@ -333,7 +361,7 @@ public sealed class KeycloakCreateResult
     /// <summary>Gets or sets the new user's id.</summary>
     public string Sub { get; set; } = string.Empty;
 
-    /// <summary>Gets or sets how the password was provisioned: <c>none</c>, <c>password_set</c>, <c>email_queued</c> or <c>email_failed</c>.</summary>
+    /// <summary>Gets or sets how the password was provisioned: <c>none</c>, <c>password_set</c>, <c>hash_imported</c>, <c>email_queued</c> or <c>email_failed</c>.</summary>
     public string PasswordSetup { get; set; } = "none";
 }
 

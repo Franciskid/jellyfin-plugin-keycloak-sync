@@ -33,6 +33,12 @@ public sealed class CreateMediaUserRequest
     /// <summary>Gets or sets the initial password (set in Keycloak, non-temporary).</summary>
     public string Password { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Gets or sets a value indicating whether to migrate an existing Jellyfin user's PBKDF2 password
+    /// hash into Keycloak instead of setting a new password (existing-user migration only, Guard SPI).
+    /// </summary>
+    public bool KeepExistingPassword { get; set; }
+
     /// <summary>Gets or sets a value indicating whether to grant the Seerr role and import into Seerr.</summary>
     public bool GrantSeerr { get; set; }
 
@@ -290,7 +296,20 @@ public sealed class MediaUserProvisioningService
         }
 
         var kcUsername = string.IsNullOrWhiteSpace(request.Username) ? jfUser.Username.Trim() : request.Username.Trim();
-        if (kcUsername.Length == 0 || string.IsNullOrEmpty(request.Password))
+        if (kcUsername.Length == 0)
+        {
+            result.Message = "Keycloak username is required.";
+            return result;
+        }
+
+        var hasNewPassword = !string.IsNullOrEmpty(request.Password);
+        if (request.KeepExistingPassword && hasNewPassword)
+        {
+            result.Message = "Choose either keeping the existing Jellyfin password or entering a new password, not both.";
+            return result;
+        }
+
+        if (!request.KeepExistingPassword && !hasNewPassword)
         {
             result.Message = "Keycloak username and initial password are required.";
             return result;
@@ -301,6 +320,23 @@ public sealed class MediaUserProvisioningService
         {
             result.Message = "Creating Keycloak users is not available: " + mutator.Reason;
             return result;
+        }
+
+        ImportedPasswordHash? importedHash = null;
+        if (request.KeepExistingPassword)
+        {
+            if (!mutator.HasCapability("password-hash-import"))
+            {
+                result.Message = "Keeping existing Jellyfin passwords requires the updated Guard SPI in Keycloak.";
+                return result;
+            }
+
+            // Read and parse Jellyfin's stored PBKDF2 hash BEFORE LinkAsync scrubs the local hash.
+            if (!JellyfinPasswordHashParser.TryParse(jfUser.Password, out importedHash) || importedHash is null)
+            {
+                result.Message = $"'{jfUser.Username}' does not have a migratable PBKDF2 password in Jellyfin (it may be blank or legacy). Enter a new initial password instead.";
+                return result;
+            }
         }
 
         var reader = await _router.GetReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -318,6 +354,7 @@ public sealed class MediaUserProvisioningService
         }
 
         string sub;
+        string passwordSetup;
         try
         {
             var created = await mutator.Client.CreateMediaUserAsync(
@@ -327,15 +364,17 @@ public sealed class MediaUserProvisioningService
                     Email = request.Email,
                     FirstName = request.FirstName,
                     LastName = request.LastName,
-                    Password = request.Password,
+                    Password = request.KeepExistingPassword ? null : request.Password,
+                    PasswordHash = importedHash,
                     RealmRoles = roles,
                     StagedEligibilityAudit = _guard.EvaluateStagedAsync
                 },
                 cancellationToken).ConfigureAwait(false);
             sub = created.Sub;
+            passwordSetup = created.PasswordSetup;
             _suppression.SuppressKeycloakUser(sub);
             result.KeycloakSub = sub;
-            result.Steps.Add($"Keycloak user '{kcUsername}' created ({mutator.Client.Mode}) in {config.ManagedGroupName} with {string.Join(", ", roles)} (password: {created.PasswordSetup}).");
+            result.Steps.Add($"Keycloak user '{kcUsername}' created ({mutator.Client.Mode}) in {config.ManagedGroupName} with {string.Join(", ", roles)} (password: {passwordSetup}).");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -367,7 +406,9 @@ public sealed class MediaUserProvisioningService
                 },
                 cancellationToken).ConfigureAwait(false);
 
-            result.Steps.Add($"Linked existing Jellyfin user '{jfUser.Username}'; sign-in now uses the new Keycloak password (watch history and devices kept).");
+            result.Steps.Add(string.Equals(passwordSetup, "hash_imported", StringComparison.Ordinal)
+                ? $"Linked existing Jellyfin user '{jfUser.Username}'; their existing password was migrated to Keycloak (watch history and devices kept)."
+                : $"Linked existing Jellyfin user '{jfUser.Username}'; sign-in now uses the new Keycloak password (watch history and devices kept).");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -547,6 +588,85 @@ public sealed class MediaUserProvisioningService
         }
 
         _audit.Write("kc.deleted", "Keycloak user deleted after its Jellyfin user was deleted.", "critical", removed.JellyfinUserId, removed.KeycloakUsername, removed.KeycloakSub);
+    }
+
+    /// <summary>
+    /// Grants and/or revokes allowlisted media roles (e.g. <c>jellyfin-user</c>, <c>seerr-user</c>)
+    /// directly in Keycloak for a linked Jellyfin user via the Guard SPI.
+    /// </summary>
+    /// <param name="jellyfinUserId">The linked Jellyfin user id.</param>
+    /// <param name="grant">Media roles to grant.</param>
+    /// <param name="revoke">Media roles to revoke.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The outcome.</returns>
+    public async Task<MutationResult> UpdateMediaRolesAsync(Guid jellyfinUserId, IReadOnlyList<string>? grant, IReadOnlyList<string>? revoke, CancellationToken cancellationToken)
+    {
+        var jfUser = _userManager.GetUserById(jellyfinUserId);
+        var link = _links.GetByJellyfinUserId(jellyfinUserId);
+        if (jfUser is null || link is null)
+        {
+            return MutationResult.Refused("User is not linked to Keycloak.");
+        }
+
+        var grantList = (grant ?? Array.Empty<string>()).Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => r.Trim()).Distinct(StringComparer.Ordinal).ToList();
+        var revokeList = (revoke ?? Array.Empty<string>()).Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => r.Trim()).Distinct(StringComparer.Ordinal).ToList();
+        if (grantList.Count == 0 && revokeList.Count == 0)
+        {
+            return MutationResult.Refused("Specify at least one media role to grant or revoke.");
+        }
+
+        var mutator = await _router.GetMutatorAsync(cancellationToken).ConfigureAwait(false);
+        if (mutator.Client is null || !mutator.HasCapability("media-roles"))
+        {
+            return MutationResult.Refused("Updating Keycloak roles directly requires the updated Guard SPI.");
+        }
+
+        var config = Plugin.Config;
+        _suppression.SuppressKeycloakUser(link.KeycloakSub);
+        GuardSpiVerdict verdict;
+        try
+        {
+            verdict = await mutator.Client.UpdateMediaRolesAsync(link.KeycloakSub, grantList, revokeList, cancellationToken).ConfigureAwait(false);
+        }
+        catch (KeycloakApiException ex)
+        {
+            var detail = ex.GuardError?.Describe() ?? ex.Message;
+            _audit.Write("user.media_roles_refused", $"Keycloak refused role update (grant=[{string.Join(", ", grantList)}] revoke=[{string.Join(", ", revokeList)}]): {detail}", "warning", jfUser.Id, jfUser.Username, link.KeycloakSub);
+            return MutationResult.Refused(detail);
+        }
+
+        var isAdmin = jfUser.HasPermission(PermissionKind.IsAdministrator);
+        var hasJf = verdict.EffectiveRealmRoles.Contains(config.JellyfinUserRole, StringComparer.Ordinal);
+        var hasSeerr = verdict.EffectiveRealmRoles.Contains(config.SeerrUserRole, StringComparer.Ordinal);
+        await _links.UpdateAsync(
+            jellyfinUserId,
+            l =>
+            {
+                l.KeycloakUsername = verdict.User.Username;
+                l.KeycloakEmail = verdict.User.Email;
+                l.KeycloakEnabled = verdict.User.Enabled;
+                l.HasJellyfinRole = hasJf;
+                l.HasSeerrRole = hasSeerr;
+                l.MediaOnly = !isAdmin && verdict.Eligible;
+                l.EligibilityBlockers = verdict.RefusalReasons.ToList();
+                l.LastSyncedUtc = DateTime.UtcNow;
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        var summary = new List<string>();
+        if (grantList.Count > 0)
+        {
+            summary.Add("granted " + string.Join(", ", grantList));
+        }
+
+        if (revokeList.Count > 0)
+        {
+            summary.Add("revoked " + string.Join(", ", revokeList));
+        }
+
+        var message = $"Updated Keycloak roles for '{jfUser.Username}': {string.Join("; ", summary)}.";
+        _audit.Write("user.media_roles", message, "info", jfUser.Id, jfUser.Username, link.KeycloakSub);
+        return MutationResult.Ok(message);
     }
 
     private async Task RollbackAsync(IKeycloakAdminClient mutator, string sub, Guid? jellyfinUserId, string username)

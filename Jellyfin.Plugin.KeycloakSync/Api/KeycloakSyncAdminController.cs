@@ -57,6 +57,22 @@ public sealed class LinkRequest
     /// an exact <c>sub</c> lookup first (also for non-GUID opaque ids), never by a fuzzy search.
     /// </summary>
     public string? KeycloakSub { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether to grant the configured Jellyfin access role directly in
+    /// Keycloak after linking when the Guard SPI supports it (default true).
+    /// </summary>
+    public bool GrantJellyfinRole { get; set; } = true;
+}
+
+/// <summary>Request to grant or revoke allowlisted media roles directly in Keycloak.</summary>
+public sealed class MediaRolesRequest
+{
+    /// <summary>Gets or sets media role names to grant.</summary>
+    public List<string>? Grant { get; set; }
+
+    /// <summary>Gets or sets media role names to revoke.</summary>
+    public List<string>? Revoke { get; set; }
 }
 
 /// <summary>Provider switch request.</summary>
@@ -74,6 +90,9 @@ public sealed class LinkFlagsRequest
 
     /// <summary>Gets or sets the Keycloak delete switch.</summary>
     public bool? AllowKeycloakDelete { get; set; }
+
+    /// <summary>Gets or sets the per-account inbound status sync switch.</summary>
+    public bool? SyncStatusFromKeycloak { get; set; }
 }
 
 /// <summary>One row of the user matrix.</summary>
@@ -108,6 +127,12 @@ public sealed class UserMatrixRow
 
     /// <summary>Gets or sets why linking or switching to Keycloak is blocked, if any.</summary>
     public string? CannotLinkReason { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether this Jellyfin user has a PBKDF2 password hash that can be migrated to Keycloak.</summary>
+    public bool HasMigratablePassword { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether automatic status sync from Keycloak is active for this user.</summary>
+    public bool SyncStatusEnabled { get; set; }
 }
 
 /// <summary>An unlinked Jellyfin user whose username matches an existing unlinked Keycloak account.</summary>
@@ -167,6 +192,7 @@ public sealed class SuggestedMatchRow
 [Route("KeycloakSync")]
 [Authorize(Policy = Policies.RequiresElevation)]
 [Produces(MediaTypeNames.Application.Json)]
+[ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 public class KeycloakSyncAdminController : ControllerBase
 {
     /// <summary>Phrase that must be typed to switch to enforce mode.</summary>
@@ -271,9 +297,14 @@ public class KeycloakSyncAdminController : ControllerBase
         var state = await _state.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
         var users = _userManager.GetUsers().ToList();
         var outboundAvailable = false;
+        var supportsMediaRoles = false;
+        var supportsPasswordHashImport = false;
         try
         {
-            outboundAvailable = (await _router.GetMutatorAsync(cancellationToken).ConfigureAwait(false)).Available;
+            var mutator = await _router.GetMutatorAsync(cancellationToken).ConfigureAwait(false);
+            outboundAvailable = mutator.Available;
+            supportsMediaRoles = mutator.Available && mutator.HasCapability("media-roles");
+            supportsPasswordHashImport = mutator.Available && mutator.HasCapability("password-hash-import");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -293,6 +324,8 @@ public class KeycloakSyncAdminController : ControllerBase
             shadowMode = config.ShadowMode,
             outboundMode = config.OutboundMode.ToString(),
             outboundAvailable,
+            supportsMediaRoles,
+            supportsPasswordHashImport,
             jellyfinUserRole = config.JellyfinUserRole,
             seerrUserRole = config.SeerrUserRole,
             keycloakAdminUsersBaseUrl,
@@ -579,7 +612,46 @@ public class KeycloakSyncAdminController : ControllerBase
         var result = await _mutations.LinkAsync(id, kcUser, false, null, cancellationToken).ConfigureAwait(false);
         if (result.Success)
         {
+            if (request.GrantJellyfinRole && !string.IsNullOrWhiteSpace(Plugin.Config.JellyfinUserRole))
+            {
+                try
+                {
+                    var mutator = await _router.GetMutatorAsync(cancellationToken).ConfigureAwait(false);
+                    if (mutator.Available && mutator.HasCapability("media-roles"))
+                    {
+                        var grant = await _provisioning.UpdateMediaRolesAsync(id, new[] { Plugin.Config.JellyfinUserRole }, Array.Empty<string>(), cancellationToken).ConfigureAwait(false);
+                        if (!grant.Success)
+                        {
+                            result.Message += $" (Note: could not grant '{Plugin.Config.JellyfinUserRole}' automatically: {grant.Message})";
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    result.Message += $" (Note: could not grant '{Plugin.Config.JellyfinUserRole}' automatically: {ex.Message})";
+                }
+            }
+
             await _inbound.SyncUsersAsync(new[] { kcUser.Id }, "link", cancellationToken).ConfigureAwait(false);
+        }
+
+        return Ok(result);
+    }
+
+    /// <summary>Grants or revokes allowlisted media roles directly in Keycloak for a linked user (Guard SPI).</summary>
+    /// <param name="id">Jellyfin user id.</param>
+    /// <param name="request">Media roles to grant and/or revoke.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The outcome.</returns>
+    [HttpPost("Users/{id}/MediaRoles")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<MutationResult>> UpdateMediaRoles([FromRoute] Guid id, [FromBody] MediaRolesRequest request, CancellationToken cancellationToken)
+    {
+        NoStore();
+        var result = await _provisioning.UpdateMediaRolesAsync(id, request.Grant, request.Revoke, cancellationToken).ConfigureAwait(false);
+        if (result.Success && _links.GetByJellyfinUserId(id) is { } link)
+        {
+            await _inbound.SyncUsersAsync(new[] { link.KeycloakSub }, "media-roles", cancellationToken).ConfigureAwait(false);
         }
 
         return Ok(result);
@@ -645,12 +717,13 @@ public class KeycloakSyncAdminController : ControllerBase
             return NotFound(new { error = "The user is not linked." });
         }
 
-        var enabling = request.AllowPasswordSyncToKeycloak == true || request.AllowKeycloakDelete == true;
-        if (enabling)
+        var isAdmin = user.HasPermission(PermissionKind.IsAdministrator);
+        var enablingOutbound = request.AllowPasswordSyncToKeycloak == true || request.AllowKeycloakDelete == true;
+        if (enablingOutbound)
         {
             // Protected users (administrators, or Keycloak accounts that are not provably media-only) can
             // never get an outbound switch: the server re-evaluates now instead of trusting the matrix.
-            if (user.HasPermission(PermissionKind.IsAdministrator))
+            if (isAdmin)
             {
                 return BadRequest(new { error = "Outbound switches cannot be enabled for Jellyfin administrators." });
             }
@@ -673,6 +746,11 @@ public class KeycloakSyncAdminController : ControllerBase
             }
         }
 
+        if (request.SyncStatusFromKeycloak == true && isAdmin && !_mutations.AnotherEnabledLocalAdminRemains(id))
+        {
+            return BadRequest(new { error = "At least one other enabled local administrator must remain as a backup before enabling automatic status sync on this administrator." });
+        }
+
         var expectedSub = link.KeycloakSub;
         var updated = await _links.ReviseAsync(
             id,
@@ -692,6 +770,11 @@ public class KeycloakSyncAdminController : ControllerBase
                 {
                     l.AllowKeycloakDelete = del;
                 }
+
+                if (request.SyncStatusFromKeycloak is { } syncStatus)
+                {
+                    l.SyncStatusFromKeycloak = syncStatus;
+                }
             },
             cancellationToken).ConfigureAwait(false);
         if (!updated)
@@ -699,7 +782,7 @@ public class KeycloakSyncAdminController : ControllerBase
             return NotFound(new { error = "The user is not linked." });
         }
 
-        _audit.Write("user.flags", $"Switches updated: password sync={request.AllowPasswordSyncToKeycloak?.ToString() ?? "unchanged"}, Keycloak delete={request.AllowKeycloakDelete?.ToString() ?? "unchanged"}.", "info", id, user.Username);
+        _audit.Write("user.flags", $"Switches updated: status sync={request.SyncStatusFromKeycloak?.ToString() ?? "unchanged"}, password sync={request.AllowPasswordSyncToKeycloak?.ToString() ?? "unchanged"}, Keycloak delete={request.AllowKeycloakDelete?.ToString() ?? "unchanged"}.", "info", id, user.Username);
         return Ok(_links.GetByJellyfinUserId(id));
     }
 
@@ -932,7 +1015,9 @@ public class KeycloakSyncAdminController : ControllerBase
             Link = link,
             Eligibility = eligibility,
             CanLinkToKeycloak = canLink,
-            CannotLinkReason = cannotLinkReason
+            CannotLinkReason = cannotLinkReason,
+            HasMigratablePassword = link is null && !IsOurs(user) && JellyfinPasswordHashParser.CanMigrate(user.Password),
+            SyncStatusEnabled = link?.ShouldSyncStatus(isAdmin) ?? !isAdmin
         };
     }
 
@@ -1054,7 +1139,7 @@ public class KeycloakSyncAdminController : ControllerBase
 
             if (rolesChecked && hasJellyfinRole == false)
             {
-                warnings.Add($"Missing the '{config.JellyfinUserRole}' role in Keycloak (grant it in Keycloak before they sign in).");
+                warnings.Add($"Missing the '{config.JellyfinUserRole}' role in Keycloak.");
             }
             else if (!rolesChecked)
             {

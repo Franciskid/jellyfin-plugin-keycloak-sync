@@ -174,47 +174,66 @@ public sealed class UserMutationService
     /// <returns>The outcome.</returns>
     public async Task<MutationResult> DisableAsync(Guid jellyfinUserId, string reason, MutationExpectation? expected, CancellationToken cancellationToken)
     {
-        using (await _locks.AcquireAsync(jellyfinUserId, cancellationToken).ConfigureAwait(false))
+        // Hold the break-glass lock before the per-user lock (same order as LinkAsync/SwitchProviderAsync)
+        // so concurrent admin disables/links can never eliminate the last enabled local administrator.
+        await _adminBreakGlassLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var user = _userManager.GetUserById(jellyfinUserId);
-            if (RefuseIfStale(jellyfinUserId, user, expected, "Disable") is { } stale)
+            using (await _locks.AcquireAsync(jellyfinUserId, cancellationToken).ConfigureAwait(false))
             {
-                return stale;
-            }
+                var user = _userManager.GetUserById(jellyfinUserId);
+                if (RefuseIfStale(jellyfinUserId, user, expected, "Disable", allowAdminIfOptedIn: true) is { } stale)
+                {
+                    return stale;
+                }
 
-            if (user is null)
-            {
-                return MutationResult.Refused("Jellyfin user not found.");
-            }
+                if (user is null)
+                {
+                    return MutationResult.Refused("Jellyfin user not found.");
+                }
 
-            if (user.HasPermission(PermissionKind.IsAdministrator))
-            {
-                _audit.Write("sync.refused", "Refused to disable a Jellyfin administrator: " + reason, "warning", user.Id, user.Username);
-                return MutationResult.Refused("Administrators are never disabled automatically.");
-            }
+                var link = _links.GetByJellyfinUserId(jellyfinUserId);
+                if (user.HasPermission(PermissionKind.IsAdministrator))
+                {
+                    if (link?.SyncStatusFromKeycloak != true)
+                    {
+                        _audit.Write("sync.refused", "Refused to disable a Jellyfin administrator: " + reason, "warning", user.Id, user.Username);
+                        return MutationResult.Refused("Administrators are never disabled automatically unless opted into status sync.");
+                    }
 
-            var link = _links.GetByJellyfinUserId(jellyfinUserId);
-            if (user.HasPermission(PermissionKind.IsDisabled))
-            {
-                return MutationResult.Ok(IsLockedByJellyfin(user, link) ? "Already disabled (locked by Jellyfin)." : "Already disabled.", changed: false);
-            }
+                    if (!AnotherEnabledLocalAdminRemains(jellyfinUserId))
+                    {
+                        _audit.Write("sync.refused", "Refused to disable administrator (no enabled local backup admin remains): " + reason, "critical", user.Id, user.Username);
+                        return MutationResult.Refused("At least one enabled local administrator must remain active (break-glass).");
+                    }
+                }
 
-            if (!AnotherEnabledUserRemains(jellyfinUserId))
-            {
-                _audit.Write("sync.refused", "Refused to disable the last enabled user: " + reason, "critical", user.Id, user.Username);
-                return MutationResult.Refused("There must be at least one enabled user.");
-            }
+                if (user.HasPermission(PermissionKind.IsDisabled))
+                {
+                    return MutationResult.Ok(IsLockedByJellyfin(user, link) ? "Already disabled (locked by Jellyfin)." : "Already disabled.", changed: false);
+                }
 
-            user.SetPermission(PermissionKind.IsDisabled, true);
-            await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
-            if (link is not null)
-            {
-                await _links.UpdateAsync(jellyfinUserId, l => { l.DisabledByPlugin = true; l.DisabledReason = reason; }, cancellationToken).ConfigureAwait(false);
-            }
+                if (!AnotherEnabledUserRemains(jellyfinUserId))
+                {
+                    _audit.Write("sync.refused", "Refused to disable the last enabled user: " + reason, "critical", user.Id, user.Username);
+                    return MutationResult.Refused("There must be at least one enabled user.");
+                }
 
-            await EndSessionsAsync(jellyfinUserId).ConfigureAwait(false);
-            _audit.Write("user.disabled", reason, "warning", user.Id, user.Username, link?.KeycloakSub);
-            return MutationResult.Ok("Disabled.");
+                user.SetPermission(PermissionKind.IsDisabled, true);
+                await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
+                if (link is not null)
+                {
+                    await _links.UpdateAsync(jellyfinUserId, l => { l.DisabledByPlugin = true; l.DisabledReason = reason; }, cancellationToken).ConfigureAwait(false);
+                }
+
+                await EndSessionsAsync(jellyfinUserId).ConfigureAwait(false);
+                _audit.Write("user.disabled", reason, "warning", user.Id, user.Username, link?.KeycloakSub);
+                return MutationResult.Ok("Disabled.");
+            }
+        }
+        finally
+        {
+            _adminBreakGlassLock.Release();
         }
     }
 
@@ -237,7 +256,7 @@ public sealed class UserMutationService
         using (await _locks.AcquireAsync(jellyfinUserId, cancellationToken).ConfigureAwait(false))
         {
             var user = _userManager.GetUserById(jellyfinUserId);
-            if (RefuseIfStale(jellyfinUserId, user, expected, "Enable") is { } stale)
+            if (RefuseIfStale(jellyfinUserId, user, expected, "Enable", allowAdminIfOptedIn: true) is { } stale)
             {
                 return stale;
             }
@@ -600,6 +619,9 @@ public sealed class UserMutationService
                 };
 
                 await _links.AddAsync(link, cancellationToken).ConfigureAwait(false);
+                // Scrub the old local password hash in the same write that hands sign-in to Keycloak,
+                // so stale local password hashes never linger in jellyfin.db once Keycloak takes over.
+                user.Password = CreateUnusableLocalHash();
                 user.AuthenticationProviderId = KeycloakAuthenticationProvider.ProviderId;
                 user.PasswordResetProviderId = KeycloakPasswordResetProvider.ProviderId;
                 await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
@@ -685,6 +707,7 @@ public sealed class UserMutationService
                         return pinError;
                     }
 
+                    user.Password = CreateUnusableLocalHash();
                     user.AuthenticationProviderId = KeycloakAuthenticationProvider.ProviderId;
                     user.PasswordResetProviderId = KeycloakPasswordResetProvider.ProviderId;
                     await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
@@ -866,8 +889,9 @@ public sealed class UserMutationService
     /// <param name="user">The fresh user (read inside the lock).</param>
     /// <param name="expected">The plan's expectation.</param>
     /// <param name="what">The action (for the audit log).</param>
+    /// <param name="allowAdminIfOptedIn">When true, allows the action on an administrator who explicitly opted in via <see cref="LinkRecord.SyncStatusFromKeycloak"/>.</param>
     /// <returns>Null or the refusal.</returns>
-    private MutationResult? RefuseIfStale(Guid jellyfinUserId, User? user, MutationExpectation? expected, string what)
+    private MutationResult? RefuseIfStale(Guid jellyfinUserId, User? user, MutationExpectation? expected, string what, bool allowAdminIfOptedIn = false)
     {
         if (expected is null)
         {
@@ -900,9 +924,13 @@ public sealed class UserMutationService
         {
             why = "the Jellyfin user no longer exists";
         }
-        else if (user.HasPermission(PermissionKind.IsAdministrator))
+        else if (user.HasPermission(PermissionKind.IsAdministrator) && (!allowAdminIfOptedIn || link.SyncStatusFromKeycloak != true))
         {
             why = "the Jellyfin user is an administrator";
+        }
+        else if (!link.ShouldSyncStatus(user.HasPermission(PermissionKind.IsAdministrator)))
+        {
+            why = "automatic status sync is off for this account";
         }
         else if (!string.Equals(user.AuthenticationProviderId, KeycloakAuthenticationProvider.ProviderId, StringComparison.Ordinal))
         {

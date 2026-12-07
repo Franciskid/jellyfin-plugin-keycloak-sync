@@ -122,4 +122,16 @@ public interface IKeycloakAdminClient
     /// <param name="cancellationToken">Cancellation.</param>
     /// <returns>A task.</returns>
     Task DeleteUserAsync(string sub, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Grants and/or revokes explicitly allowlisted media roles (such as <c>jellyfin-user</c> or
+    /// <c>seerr-user</c>) on a Keycloak user. Only supported by the Guard SPI, which enforces the
+    /// allowlist server-side and never touches non-media roles.
+    /// </summary>
+    /// <param name="sub">The Keycloak id.</param>
+    /// <param name="grant">Media role names to grant.</param>
+    /// <param name="revoke">Media role names to revoke.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The updated Guard SPI user verdict.</returns>
+    Task<GuardSpiVerdict> UpdateMediaRolesAsync(string sub, IReadOnlyList<string> grant, IReadOnlyList<string> revoke, CancellationToken cancellationToken);
 }

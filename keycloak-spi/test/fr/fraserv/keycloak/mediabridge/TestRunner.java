@@ -472,15 +472,48 @@ public final class TestRunner {
 
         Map<String, Object> health = MediaBridgeResourceProvider.healthBody(
                 r.model(), MediaBridgeConfig.load(k -> null, k -> null), true, false, true);
-        check("health carries the immutable realmId right after realm",
+        check("health carries the immutable realmId right after realm and capabilities",
                 "realm-id".equals(health.get("realmId")) && "homelab".equals(health.get("realm"))
                         && List.copyOf(health.keySet()).equals(List.of("status", "version", "realm", "realmId", "clientId",
                         "managedGroup", "managedGroupExists", "allowedRoles", "allowedGroups", "webhookConfigured",
-                        "listenerEnabled", "adminEventsEnabled")));
+                        "listenerEnabled", "adminEventsEnabled", "capabilities"))
+                        && List.of("media-roles", "password-hash-import").equals(health.get("capabilities")));
         check("health status ok, flags passed through",
                 "ok".equals(health.get("status")) && Boolean.TRUE.equals(health.get("managedGroupExists"))
                         && Boolean.FALSE.equals(health.get("webhookConfigured"))
                         && Boolean.TRUE.equals(health.get("listenerEnabled")));
+
+        // Password hash migration validator tests
+        String salt16 = java.util.Base64.getEncoder().encodeToString(new byte[16]);
+        String hash64 = java.util.Base64.getEncoder().encodeToString(new byte[64]);
+        MediaBridgeResourceProvider.ParsedPasswordHash okHash = MediaBridgeResourceProvider.parsePasswordHash(Map.of(
+                "algorithm", "PBKDF2-SHA512", "iterations", 210000, "salt", salt16, "hash", hash64));
+        check("parsePasswordHash accepts PBKDF2-SHA512 and normalizes algorithm lowercase",
+                "pbkdf2-sha512".equals(okHash.algorithm()) && okHash.iterations() == 210000
+                        && okHash.salt().length == 16 && hash64.equals(okHash.hashBase64()));
+        check("parsePasswordHash accepts legacy pbkdf2 (SHA-1) with >=1000 iterations",
+                "pbkdf2".equals(MediaBridgeResourceProvider.parsePasswordHash(Map.of(
+                        "algorithm", "pbkdf2", "iterations", 1000, "salt", salt16, "hash",
+                        java.util.Base64.getEncoder().encodeToString(new byte[32]))).algorithm()));
+        checkPasswordHashRejected("rejects md5 algorithm", Map.of("algorithm", "md5", "iterations", 210000, "salt", salt16, "hash", hash64), null);
+        checkPasswordHashRejected("rejects iterations below 1000", Map.of("algorithm", "pbkdf2-sha512", "iterations", 999, "salt", salt16, "hash", hash64), null);
+        checkPasswordHashRejected("rejects DoS iterations above 5M", Map.of("algorithm", "pbkdf2-sha512", "iterations", 5_000_001, "salt", salt16, "hash", hash64), null);
+        checkPasswordHashRejected("rejects short salt (<8 bytes)", Map.of("algorithm", "pbkdf2-sha512", "iterations", 210000,
+                "salt", java.util.Base64.getEncoder().encodeToString(new byte[4]), "hash", hash64), null);
+        checkPasswordHashRejected("rejects short hash (<16 bytes)", Map.of("algorithm", "pbkdf2-sha512", "iterations", 210000,
+                "salt", salt16, "hash", java.util.Base64.getEncoder().encodeToString(new byte[8])), null);
+        checkPasswordHashRejected("rejects invalid base64 without echoing secret", Map.of("algorithm", "pbkdf2-sha512", "iterations", 210000,
+                "salt", "not-valid-base64!!!SECRET_SALT", "hash", hash64), "SECRET_SALT");
+    }
+
+    private static void checkPasswordHashRejected(String label, Object input, String forbiddenInError) {
+        try {
+            MediaBridgeResourceProvider.parsePasswordHash(input);
+            check("parsePasswordHash " + label, false);
+        } catch (IllegalArgumentException e) {
+            boolean leaked = forbiddenInError != null && e.getMessage() != null && e.getMessage().contains(forbiddenInError);
+            check("parsePasswordHash " + label, !leaked);
+        }
     }
 
     private static void packagingTests() {

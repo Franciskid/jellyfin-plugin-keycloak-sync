@@ -98,10 +98,11 @@ public static class InboundSyncPlanner
             return plan;
         }
 
-        if (input.IsAdministrator)
+        if (!link.ShouldSyncStatus(input.IsAdministrator))
         {
-            // Hard admin lock: never auto-disabled, never auto-deleted.
-            plan.Note = "Administrator: never disabled or deleted automatically.";
+            plan.Note = input.IsAdministrator
+                ? "Administrator: automatic status sync is off (opt in per user when another local backup admin remains)."
+                : "Automatic status sync is turned off for this account.";
             return plan;
         }
 
@@ -216,7 +217,7 @@ public static class InboundSyncPlanner
             plan.Actions.Add(Action(SyncActionKind.Enable, input, now, "Keycloak access restored."));
         }
 
-        if (!input.SeerrEnabled)
+        if (input.IsAdministrator || !input.SeerrEnabled)
         {
             return;
         }
@@ -264,6 +265,17 @@ public static class InboundSyncPlanner
         }
 
         plan.DeletionConfirmed = true;
+        if (input.IsAdministrator)
+        {
+            // Opted-in administrators can be disabled when deleted in Keycloak, NEVER scheduled or deleted.
+            if (!input.IsDisabled)
+            {
+                plan.Actions.Add(Action(SyncActionKind.Disable, input, now, "Deleted in Keycloak: administrator disabled (administrators are never deleted automatically)."));
+            }
+
+            return;
+        }
+
         var grace = TimeSpan.FromDays(Math.Clamp(config.DeleteGracePeriodDays, 0, 90));
         if (!alreadyConfirmed)
         {

@@ -22,6 +22,14 @@ public sealed class MutatorResolution
 
     /// <summary>Gets a value indicating whether Keycloak enforces the media-only policy server-side.</summary>
     public bool ServerSideEnforced => Client?.EnforcesPolicyServerSide == true;
+
+    /// <summary>Gets or sets optional feature capabilities advertised by the backend (Guard SPI).</summary>
+    public IReadOnlyList<string> Capabilities { get; set; } = Array.Empty<string>();
+
+    /// <summary>Returns whether the active backend advertises <paramref name="capability"/>.</summary>
+    /// <param name="capability">The capability name.</param>
+    /// <returns>True when supported.</returns>
+    public bool HasCapability(string capability) => Capabilities.Contains(capability, StringComparer.Ordinal);
 }
 
 /// <summary>Summary of the bridge's mode and permissions, for the health check.</summary>
@@ -197,7 +205,12 @@ public sealed class KeycloakClientRouter
                 var probe = await DetectGuardSpiAsync(false, cancellationToken).ConfigureAwait(false);
                 if (probe.CanRouteWrites)
                 {
-                    return new MutatorResolution { Client = _guard, Reason = "Tier 2 Guard SPI enforces the media-only policy inside Keycloak." };
+                    return new MutatorResolution
+                    {
+                        Client = _guard,
+                        Reason = "Tier 2 Guard SPI enforces the media-only policy inside Keycloak.",
+                        Capabilities = probe.Health?.Capabilities ?? Array.Empty<string>()
+                    };
                 }
 
                 return new MutatorResolution

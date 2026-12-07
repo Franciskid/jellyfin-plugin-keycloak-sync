@@ -113,9 +113,11 @@
         #KeycloakSyncConfigPage .ks-modal { position: fixed; inset: 0; background: rgba(0,0,0,.62); display: flex; align-items: center; justify-content: center; z-index: 1100; padding: 1rem; }
         #KeycloakSyncConfigPage .ks-modal[hidden] { display: none; }
         #KeycloakSyncConfigPage .ks-modal-box { background: var(--theme-body-background, #202020); color: inherit; border-radius: 4px; padding: 1.35rem; width: min(36rem, 100%); max-height: 90vh; overflow: auto; box-shadow: 0 12px 40px rgba(0,0,0,.55); border: 1px solid rgba(127,127,127,.24); }
+        #KeycloakSyncConfigPage .ks-modal-box.ks-modal-wide { width: min(60rem, 100%); }
         #KeycloakSyncConfigPage .ks-modal-box h3 { margin: 0 0 .75rem; }
         #KeycloakSyncConfigPage .ks-modal-field { margin-bottom: .75rem; }
         #KeycloakSyncConfigPage .ks-modal-field label { display: block; font-size: .86em; margin-bottom: .25rem; opacity: .82; }
+        #KeycloakSyncConfigPage .ks-text-input.ks-compact { padding: .3rem .45rem; font-size: .88em; }
 
         #KeycloakSyncConfigPage .ks-toast { position: fixed; bottom: 1.5rem; right: 1.5rem; max-width: 28rem; padding: .75rem 1rem; border-radius: 4px; background: #2c2c2c; color: #fff; z-index: 1200; box-shadow: 0 6px 24px rgba(0,0,0,.45); border: 1px solid rgba(255,255,255,.12); }
         #KeycloakSyncConfigPage .ks-toast.error { background: #8f2d2d; border-color: rgba(255,150,150,.3); }
@@ -151,6 +153,7 @@
                     <div id="ksSyncSummary" class="ks-status-line"></div>
                     <div class="ks-actions">
                         <button is="emby-button" type="button" class="raised button-submit" id="ksCreateMedia" title="Create a brand-new user in both Keycloak and Jellyfin at the same time."><span>Create new user</span></button>
+                        <button is="emby-button" type="button" class="raised" id="ksBulkMigrate" title="Create Keycloak accounts for multiple existing local Jellyfin users at once, keeping their current passwords."><span>Migrate users…</span></button>
                         <button is="emby-button" type="button" class="raised" id="ksFindMatches" title="Scan unlinked Jellyfin users for matching usernames that already exist in Keycloak."><span>Find matches</span></button>
                         <button is="emby-button" type="button" class="raised" id="ksReconcile" title="Check already-linked users against Keycloak for disabled accounts or role changes."><span>Sync all</span></button>
                     </div>
@@ -160,7 +163,7 @@
                 <div id="ksMatchesHost"></div>
 
                 <p class="ks-small ks-muted" style="margin:0 0 .75rem;">
-                    Use <strong>Link</strong> if a person already has a Keycloak account, or <strong>Create in Keycloak</strong> to create one for their existing Jellyfin profile. Leave a user unlinked to keep their local Jellyfin password.
+                    Use <strong>Link</strong> if someone already has a Keycloak account, or <strong>Create in Keycloak</strong> (or <strong>Migrate users…</strong>) to create Keycloak accounts for existing Jellyfin profiles while keeping their passwords and watch history.
                 </p>
 
                 <div class="ks-table-wrap">
@@ -168,9 +171,9 @@
                         <thead>
                         <tr>
                             <th>User</th>
-                            <th>Sign-in <span class="ks-help" tabindex="0" title="Local = Jellyfin password. Keycloak (ready) = linked and ready to sign in with Keycloak. Needs role = linked, but you must assign the jellyfin-user role in Keycloak first.">?</span></th>
-                            <th>Keycloak account <span class="ks-help" tabindex="0" title="The linked Keycloak account. Click the username to open its Role Mapping page in Keycloak.">?</span></th>
-                            <th>Keycloak sync <span class="ks-help" tabindex="0" title="Sign-in only (normal for admins and multi-app homelab accounts): Jellyfin verifies login but cannot change their Keycloak password or delete their Keycloak account. Media-only: dedicated media account with optional password sync and delete.">?</span></th>
+                            <th>Sign-in <span class="ks-help" tabindex="0" title="Local = Jellyfin password. Keycloak (ready) = linked and ready to sign in with Keycloak. Needs role = linked, click Grant to assign the access role in Keycloak.">?</span></th>
+                            <th>Keycloak account <span class="ks-help" tabindex="0" title="The linked Keycloak account. Click Grant to assign the Jellyfin role directly, or click the username to open the account in Keycloak.">?</span></th>
+                            <th>Keycloak sync <span class="ks-help" tabindex="0" title="Sync status controls whether disabling or removing the role in Keycloak automatically disables this Jellyfin account (admins default to off and can opt in while a local backup admin remains). Media-only accounts can also opt into password sync and delete.">?</span></th>
                             <th id="ksSeerrColHead">Seerr <span class="ks-help" tabindex="0" title="Seerr access synced from the seerr-user role in Keycloak. Administrators are never modified automatically.">?</span></th>
                             <th class="ks-right">Actions</th>
                         </tr>
@@ -242,7 +245,7 @@
                         <!-- 2. Client secrets -->
                         <div class="ks-section">
                             <h3>2. Client secrets</h3>
-                            <p class="ks-section-desc">Paste the secrets from Keycloak (<strong>Clients &gt; Credentials</strong>). Stored privately in <code>secrets.json</code> (mode 0600), never in Jellyfin's plugin XML.</p>
+                            <p class="ks-section-desc">Paste the client secrets from Keycloak (<strong>Clients &gt; Credentials</strong>).</p>
                             <div id="ksCoreSecrets"></div>
                         </div>
 
@@ -253,7 +256,7 @@
 
                             <div class="checkboxContainer checkboxContainer-withDescription">
                                 <label><input is="emby-checkbox" type="checkbox" data-cfg="EnableInboundSync" id="ksEnableInbound" /><span>Sync account status from Keycloak</span></label>
-                                <div class="fieldDescription checkboxFieldDescription">When someone is disabled or loses the <code>jellyfin-user</code> role in Keycloak, Jellyfin disables their account (keeping watch history). Administrators are never touched.</div>
+                                <div class="fieldDescription checkboxFieldDescription">When someone is disabled or loses the <code>jellyfin-user</code> role in Keycloak, Jellyfin disables their account (keeping watch history). You can toggle status sync per account on the Users tab.</div>
                             </div>
                             <div class="ks-indent" id="ksInboundBox">
                                 <div id="ksSyncModeControl"></div>
@@ -265,7 +268,7 @@
                                     <option value="GuardSpi">Guard SPI (recommended for shared realms)</option>
                                     <option value="DedicatedRealm">Dedicated media-only realm</option>
                                 </select>
-                                <div class="fieldDescription">Required for <strong>Create in Keycloak</strong> and per-user password sync. On a shared realm, install <code>keycloak-media-bridge.jar</code> in Keycloak so non-media accounts stay protected server-side.</div>
+                                <div class="fieldDescription">Required to create Keycloak accounts, grant media roles, migrate existing passwords, or sync password changes from Jellyfin.</div>
                             </div>
                             <div class="ks-indent" id="ksGuardSpiBox">
                                 <div class="checkboxContainer checkboxContainer-withDescription">

@@ -56,6 +56,10 @@ public sealed class GuardSpiHealthWire
     /// <summary>Gets or sets a value indicating whether the realm stores admin events.</summary>
     [JsonPropertyName("adminEventsEnabled")]
     public bool? AdminEventsEnabled { get; set; }
+
+    /// <summary>Gets or sets optional feature capabilities advertised by the SPI (e.g. <c>media-roles</c>, <c>password-hash-import</c>).</summary>
+    [JsonPropertyName("capabilities")]
+    public List<string>? Capabilities { get; set; }
 }
 
 /// <summary>Wire DTO of the flat user object returned by <c>GET /users</c>, <c>GET /users/{sub}</c> and <c>POST /users</c>.</summary>
@@ -283,6 +287,14 @@ public sealed class GuardSpiHealth
     /// <summary>Gets or sets a value indicating whether the realm stores admin events.</summary>
     public bool AdminEventsEnabled { get; set; }
 
+    /// <summary>Gets or sets optional feature capabilities advertised by the SPI.</summary>
+    public IReadOnlyList<string> Capabilities { get; set; } = Array.Empty<string>();
+
+    /// <summary>Returns whether the SPI advertised <paramref name="capability"/>.</summary>
+    /// <param name="capability">The capability name.</param>
+    /// <returns>True when present.</returns>
+    public bool HasCapability(string capability) => Capabilities.Contains(capability, StringComparer.Ordinal);
+
     /// <summary>Maps and validates the wire DTO. Throws a protocol error for missing fields.</summary>
     /// <param name="wire">The wire DTO.</param>
     /// <returns>The health.</returns>
@@ -323,7 +335,8 @@ public sealed class GuardSpiHealth
             AllowedGroups = wire.AllowedGroups!.ToList(),
             WebhookConfigured = wire.WebhookConfigured!.Value,
             ListenerEnabled = wire.ListenerEnabled!.Value,
-            AdminEventsEnabled = wire.AdminEventsEnabled!.Value
+            AdminEventsEnabled = wire.AdminEventsEnabled!.Value,
+            Capabilities = wire.Capabilities?.Where(c => !string.IsNullOrWhiteSpace(c)).ToList() ?? new List<string>()
         };
     }
 
@@ -542,7 +555,7 @@ public sealed class GuardSpiVerdict
 public static class GuardSpiProtocol
 {
     /// <summary>The password setup values the SPI may return.</summary>
-    public static readonly IReadOnlyList<string> PasswordSetupValues = new[] { "none", "password_set", "email_queued", "email_failed" };
+    public static readonly IReadOnlyList<string> PasswordSetupValues = new[] { "none", "password_set", "hash_imported", "email_queued", "email_failed" };
 
     /// <summary>Builds a protocol-error exception (the SPI answered something the contract does not allow).</summary>
     /// <param name="detail">Detail.</param>

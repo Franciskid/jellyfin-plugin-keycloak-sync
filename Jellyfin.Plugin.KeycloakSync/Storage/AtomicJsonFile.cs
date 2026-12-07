@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -137,6 +138,13 @@ internal static class AtomicJsonFile
         {
             TryDelete(tempPath);
             throw;
+        }
+        finally
+        {
+            if (ownerOnly)
+            {
+                CryptographicOperations.ZeroMemory(bytes);
+            }
         }
     }
 

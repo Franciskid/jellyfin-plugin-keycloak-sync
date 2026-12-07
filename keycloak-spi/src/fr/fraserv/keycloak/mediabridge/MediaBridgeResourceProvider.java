@@ -29,6 +29,7 @@ import org.keycloak.models.RoleModel;
 import org.keycloak.models.UserCredentialModel;
 import org.keycloak.models.UserManager;
 import org.keycloak.models.UserModel;
+import org.keycloak.models.credential.PasswordCredentialModel;
 import org.keycloak.policy.PasswordPolicyManagerProvider;
 import org.keycloak.policy.PolicyError;
 import org.keycloak.representations.AccessToken;
@@ -40,11 +41,15 @@ import org.keycloak.util.JsonSerialization;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -71,6 +76,21 @@ public class MediaBridgeResourceProvider implements RealmResourceProvider {
     private static final int MAX_PAGE = 500;
     static final String LISTENER_ID = MediaBridgeEventListenerProviderFactory.PROVIDER_ID;
     static final String SERVICE_ACCOUNT_REASON = "SERVICE_ACCOUNT";
+    static final Set<String> ALLOWED_HASH_ALGORITHMS = Set.of("pbkdf2-sha512", "pbkdf2-sha256", "pbkdf2");
+    static final int MIN_HASH_ITERATIONS = 1_000;
+    static final int MAX_HASH_ITERATIONS = 5_000_000;
+    static final int MIN_SALT_BYTES = 8;
+    static final int MAX_SALT_BYTES = 128;
+    static final int MIN_HASH_BYTES = 16;
+    static final int MAX_HASH_BYTES = 128;
+
+    /** Validated PBKDF2 credential payload for new media-only user migration (never logged or echoed). */
+    record ParsedPasswordHash(String algorithm, int iterations, byte[] salt, String hashBase64) {
+        @Override
+        public String toString() {
+            return "ParsedPasswordHash[algorithm=" + algorithm + ", iterations=" + iterations + ", redacted]";
+        }
+    }
 
     /** How a looked-up user may be exposed through the bridge. */
     enum Visibility {
@@ -137,6 +157,7 @@ public class MediaBridgeResourceProvider implements RealmResourceProvider {
         body.put("webhookConfigured", webhookConfigured);
         body.put("listenerEnabled", listenerEnabled);
         body.put("adminEventsEnabled", realm.isAdminEventsEnabled());
+        body.put("capabilities", List.of("media-roles", "password-hash-import"));
         return body;
     }
 
@@ -242,6 +263,7 @@ public class MediaBridgeResourceProvider implements RealmResourceProvider {
         String username = trimToNull(string(req, "username"));
         String email = trimToNull(string(req, "email"));
         String password = string(req, "password");
+        Object rawPasswordHash = req.get("passwordHash");
         boolean sendEmail = bool(req, "sendUpdatePasswordEmail", false);
         List<String> requestedRoles;
         try {
@@ -259,12 +281,22 @@ public class MediaBridgeResourceProvider implements RealmResourceProvider {
         if (password != null && password.isBlank()) {
             return error(Response.Status.BAD_REQUEST, "password must not be blank", null);
         }
-        if (password != null && sendEmail) {
+        int passwordModes = (password != null ? 1 : 0) + (rawPasswordHash != null ? 1 : 0) + (sendEmail ? 1 : 0);
+        if (passwordModes > 1) {
             return error(Response.Status.BAD_REQUEST,
-                    "password and sendUpdatePasswordEmail are mutually exclusive", null);
+                    "password, passwordHash and sendUpdatePasswordEmail are mutually exclusive", null);
         }
         if (sendEmail && email == null) {
             return error(Response.Status.BAD_REQUEST, "sendUpdatePasswordEmail requires an email", null);
+        }
+
+        ParsedPasswordHash parsedHash = null;
+        if (rawPasswordHash != null) {
+            try {
+                parsedHash = parsePasswordHash(rawPasswordHash);
+            } catch (IllegalArgumentException e) {
+                return error(Response.Status.BAD_REQUEST, e.getMessage(), null);
+            }
         }
 
         // Typed check: a client role never satisfies a realm-role allowlist entry (or vice
@@ -344,6 +376,13 @@ public class MediaBridgeResourceProvider implements RealmResourceProvider {
                 return invalid;
             }
             passwordSetup = "password_set";
+        } else if (parsedHash != null) {
+            Response invalid = applyPasswordHash(user, parsedHash);
+            if (invalid != null) {
+                session.getTransactionManager().setRollbackOnly();
+                return invalid;
+            }
+            passwordSetup = "hash_imported";
         } else if (sendEmail) {
             user.addRequiredAction(UserModel.RequiredAction.UPDATE_PASSWORD);
             passwordSetup = queueUpdatePasswordEmail(realm, user) ? "email_queued" : "email_failed";
@@ -397,6 +436,92 @@ public class MediaBridgeResourceProvider implements RealmResourceProvider {
         audit("SET_PASSWORD", sub, "ok", List.of());
         notifyBridge(realm, WebhookEvents.USER_PASSWORD_CHANGED, user.getId());
         return Response.noContent().build();
+    }
+
+    /**
+     * Grants or revokes ONLY explicitly allowlisted media roles (e.g. {@code jellyfin-user},
+     * {@code seerr-user}) on any non-service-account user. Never touches non-media roles,
+     * groups, passwords, or service accounts, so multi-app accounts stay protected while
+     * still letting Jellyfin grant media access directly.
+     */
+    @POST
+    @Path("users/{sub}/media-roles")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response updateMediaRoles(@PathParam("sub") String sub, String rawBody) {
+        Response denied = authenticate();
+        if (denied != null) {
+            return denied;
+        }
+        RealmModel realm = realm();
+        Map<String, Object> req = parse(rawBody);
+        if (req == null) {
+            return error(Response.Status.BAD_REQUEST, "Request body must be a JSON object", null);
+        }
+
+        List<String> grantNames;
+        List<String> revokeNames;
+        try {
+            grantNames = stringList(req, "grant");
+            revokeNames = stringList(req, "revoke");
+        } catch (IllegalArgumentException e) {
+            return error(Response.Status.BAD_REQUEST, e.getMessage(), null);
+        }
+        if (grantNames.isEmpty() && revokeNames.isEmpty()) {
+            return error(Response.Status.BAD_REQUEST, "At least one role in grant or revoke is required", null);
+        }
+
+        List<String> allRequested = new ArrayList<>(grantNames.size() + revokeNames.size());
+        allRequested.addAll(grantNames);
+        allRequested.addAll(revokeNames);
+        List<String> disallowed = allRequested.stream()
+                .filter(r -> !policy.isAllowedRole(RoleRef.parse(r), realm))
+                .distinct()
+                .toList();
+        if (!disallowed.isEmpty()) {
+            audit("MEDIA_ROLES", sub, "refused", List.of("ROLE_NOT_ALLOWED:" + disallowed));
+            Map<String, Object> extra = new LinkedHashMap<>();
+            extra.put("disallowedRoles", disallowed);
+            extra.put("allowedRoles", List.copyOf(config.allowedRoles()));
+            return error(Response.Status.FORBIDDEN, "Requested roles are not in the media allowlist", extra);
+        }
+
+        UserModel user = session.users().getUserById(realm, sub);
+        Response hidden = lookupRefusal(user);
+        if (hidden != null) {
+            return hidden;
+        }
+
+        List<RoleModel> grantRoles = new ArrayList<>();
+        List<RoleModel> revokeRoles = new ArrayList<>();
+        List<String> missingRoles = new ArrayList<>();
+        for (String name : new LinkedHashSet<>(grantNames)) {
+            RoleModel role = resolveRole(realm, RoleRef.parse(name));
+            if (role == null) {
+                missingRoles.add(name);
+            } else {
+                grantRoles.add(role);
+            }
+        }
+        for (String name : new LinkedHashSet<>(revokeNames)) {
+            RoleModel role = resolveRole(realm, RoleRef.parse(name));
+            if (role == null) {
+                missingRoles.add(name);
+            } else {
+                revokeRoles.add(role);
+            }
+        }
+        if (!missingRoles.isEmpty()) {
+            return error(Response.Status.BAD_REQUEST, "Requested roles do not exist in realm",
+                    Map.of("missingRoles", missingRoles));
+        }
+
+        grantRoles.forEach(user::grantRole);
+        revokeRoles.forEach(user::deleteRoleMapping);
+
+        audit("MEDIA_ROLES", sub + " grant=" + grantNames + " revoke=" + revokeNames, "ok", List.of());
+        notifyBridge(realm, WebhookEvents.USER_ROLES_CHANGED, user.getId());
+        return json(Response.Status.OK, represent(realm, user));
     }
 
     @DELETE
@@ -571,6 +696,83 @@ public class MediaBridgeResourceProvider implements RealmResourceProvider {
             LOG.warnf("media-bridge: password credential update returned false for user %s", user.getId());
             return error(Response.Status.INTERNAL_SERVER_ERROR, "Password could not be updated",
                     Map.of("reason", "CREDENTIAL_UPDATE_FAILED"));
+        }
+        user.removeRequiredAction(UserModel.RequiredAction.UPDATE_PASSWORD);
+        return null;
+    }
+
+    /**
+     * Parses and validates an imported PBKDF2 password hash (Jellyfin migration). Strict algorithm
+     * allowlist and iteration/length bounds; never includes raw salt or hash values in error messages.
+     */
+    static ParsedPasswordHash parsePasswordHash(Object raw) {
+        if (!(raw instanceof Map<?, ?> map)) {
+            throw new IllegalArgumentException("passwordHash must be a JSON object");
+        }
+        Object algObj = map.get("algorithm");
+        if (!(algObj instanceof String algStr) || algStr.isBlank()) {
+            throw new IllegalArgumentException("passwordHash.algorithm is required");
+        }
+        String algorithm = algStr.trim().toLowerCase(Locale.ROOT);
+        if (!ALLOWED_HASH_ALGORITHMS.contains(algorithm)) {
+            throw new IllegalArgumentException("passwordHash.algorithm must be one of " + ALLOWED_HASH_ALGORITHMS);
+        }
+
+        Object iterObj = map.get("iterations");
+        int iterations;
+        if (iterObj instanceof Integer i) {
+            iterations = i;
+        } else if (iterObj instanceof Long l && l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) {
+            iterations = l.intValue();
+        } else if (iterObj instanceof Number n && n.doubleValue() == Math.floor(n.doubleValue())
+                && n.longValue() >= Integer.MIN_VALUE && n.longValue() <= Integer.MAX_VALUE) {
+            iterations = n.intValue();
+        } else {
+            throw new IllegalArgumentException("passwordHash.iterations must be an integer");
+        }
+        if (iterations < MIN_HASH_ITERATIONS || iterations > MAX_HASH_ITERATIONS) {
+            throw new IllegalArgumentException("passwordHash.iterations must be between "
+                    + MIN_HASH_ITERATIONS + " and " + MAX_HASH_ITERATIONS);
+        }
+
+        byte[] salt = decodeStrictBase64(map.get("salt"), "passwordHash.salt", MIN_SALT_BYTES, MAX_SALT_BYTES);
+        byte[] hash = decodeStrictBase64(map.get("hash"), "passwordHash.hash", MIN_HASH_BYTES, MAX_HASH_BYTES);
+        return new ParsedPasswordHash(algorithm, iterations, salt, Base64.getEncoder().encodeToString(hash));
+    }
+
+    private static byte[] decodeStrictBase64(Object raw, String field, int minBytes, int maxBytes) {
+        if (!(raw instanceof String s) || s.isBlank()) {
+            throw new IllegalArgumentException(field + " is required");
+        }
+        byte[] decoded;
+        try {
+            decoded = Base64.getDecoder().decode(s.trim());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(field + " must be valid base64");
+        }
+        if (decoded.length < minBytes || decoded.length > maxBytes) {
+            throw new IllegalArgumentException(field + " must decode to " + minBytes + "-" + maxBytes + " bytes");
+        }
+        return decoded;
+    }
+
+    private Response applyPasswordHash(UserModel user, ParsedPasswordHash hash) {
+        try {
+            PasswordCredentialModel credential = PasswordCredentialModel.createFromValues(
+                    hash.algorithm(), hash.salt(), hash.iterations(), hash.hashBase64());
+            if (user.credentialManager().createStoredCredential(credential) == null) {
+                session.getTransactionManager().setRollbackOnly();
+                LOG.warnf("media-bridge: password hash import returned null for user %s", user.getId());
+                return error(Response.Status.INTERNAL_SERVER_ERROR, "Password hash could not be imported",
+                        Map.of("reason", "CREDENTIAL_IMPORT_FAILED"));
+            }
+        } catch (RuntimeException e) {
+            session.getTransactionManager().setRollbackOnly();
+            LOG.warnf("media-bridge: password hash import failed for user %s", user.getId());
+            return error(Response.Status.INTERNAL_SERVER_ERROR, "Password hash could not be imported",
+                    Map.of("reason", "CREDENTIAL_IMPORT_FAILED"));
+        } finally {
+            Arrays.fill(hash.salt(), (byte) 0);
         }
         user.removeRequiredAction(UserModel.RequiredAction.UPDATE_PASSWORD);
         return null;

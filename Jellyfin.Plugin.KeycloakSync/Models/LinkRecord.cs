@@ -55,6 +55,19 @@ public sealed class LinkRecord
     /// <summary>Gets or sets a value indicating whether deleting the Jellyfin user may delete the Keycloak user (per-user opt-in).</summary>
     public bool AllowKeycloakDelete { get; set; }
 
+    /// <summary>
+    /// Gets or sets whether inbound Keycloak status sync (disabling/re-enabling when Keycloak disables
+    /// the account or removes the Jellyfin role) is active for this user. Null uses the safe default:
+    /// on for non-administrators, off for administrators. Administrators who opt in can only be
+    /// disabled or re-enabled (never deleted, and never when they are the last enabled local admin).
+    /// </summary>
+    public bool? SyncStatusFromKeycloak { get; set; }
+
+    /// <summary>Returns whether inbound status sync from Keycloak is active for this link.</summary>
+    /// <param name="isAdministrator">Whether the Jellyfin user is an administrator.</param>
+    /// <returns>True when inbound status sync should run for this user.</returns>
+    public bool ShouldSyncStatus(bool isAdministrator) => SyncStatusFromKeycloak ?? !isAdministrator;
+
     /// <summary>Gets or sets a value indicating whether the plugin (not Jellyfin, not an admin) disabled this user.</summary>
     public bool DisabledByPlugin { get; set; }
 

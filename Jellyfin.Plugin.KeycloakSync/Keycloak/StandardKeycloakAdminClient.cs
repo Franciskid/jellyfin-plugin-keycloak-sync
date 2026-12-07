@@ -461,6 +461,11 @@ public class StandardKeycloakAdminClient : IKeycloakAdminClient
             throw new NotSupportedException("Update-password emails are only offered by the Guard SPI backend.");
         }
 
+        if (request.PasswordHash is not null)
+        {
+            throw new NotSupportedException("Importing existing Jellyfin password hashes is only offered by the Guard SPI backend.");
+        }
+
         if (request.StagedEligibilityAudit is null)
         {
             // Fail closed: the stock API has no server-side policy, so the staged audit is mandatory.
@@ -569,6 +574,10 @@ public class StandardKeycloakAdminClient : IKeycloakAdminClient
 
         EnsureSuccess(status, body, "delete user");
     }
+
+    /// <inheritdoc />
+    public virtual Task<GuardSpiVerdict> UpdateMediaRolesAsync(string sub, IReadOnlyList<string> grant, IReadOnlyList<string> revoke, CancellationToken cancellationToken)
+        => throw new NotSupportedException("Managing media roles directly is only offered by the Guard SPI backend.");
 
     /// <summary>Escapes a path segment.</summary>
     /// <param name="value">The value.</param>

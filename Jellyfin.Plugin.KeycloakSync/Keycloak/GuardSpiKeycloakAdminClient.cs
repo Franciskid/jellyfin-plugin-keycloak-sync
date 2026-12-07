@@ -373,9 +373,11 @@ public sealed class GuardSpiKeycloakAdminClient : StandardKeycloakAdminClient
     {
         ArgumentNullException.ThrowIfNull(request);
         var hasPassword = !string.IsNullOrEmpty(request.Password);
-        if (hasPassword && request.SendUpdatePasswordEmail)
+        var hasPasswordHash = request.PasswordHash is not null;
+        var passwordModes = (hasPassword ? 1 : 0) + (hasPasswordHash ? 1 : 0) + (request.SendUpdatePasswordEmail ? 1 : 0);
+        if (passwordModes > 1)
         {
-            throw new ArgumentException("password and sendUpdatePasswordEmail are mutually exclusive", nameof(request));
+            throw new ArgumentException("password, passwordHash and sendUpdatePasswordEmail are mutually exclusive", nameof(request));
         }
 
         if (request.SendUpdatePasswordEmail && string.IsNullOrWhiteSpace(request.Email))
@@ -399,6 +401,16 @@ public sealed class GuardSpiKeycloakAdminClient : StandardKeycloakAdminClient
         if (hasPassword)
         {
             payload["password"] = request.Password;
+        }
+        else if (hasPasswordHash)
+        {
+            payload["passwordHash"] = new Dictionary<string, object>
+            {
+                ["algorithm"] = request.PasswordHash!.Algorithm,
+                ["iterations"] = request.PasswordHash.Iterations,
+                ["salt"] = request.PasswordHash.SaltBase64,
+                ["hash"] = request.PasswordHash.HashBase64
+            };
         }
         else if (request.SendUpdatePasswordEmail)
         {
@@ -453,7 +465,9 @@ public sealed class GuardSpiKeycloakAdminClient : StandardKeycloakAdminClient
 
         var expected = hasPassword
             ? new[] { "password_set" }
-            : request.SendUpdatePasswordEmail ? new[] { "email_queued", "email_failed" } : new[] { "none" };
+            : hasPasswordHash
+                ? new[] { "hash_imported" }
+                : request.SendUpdatePasswordEmail ? new[] { "email_queued", "email_failed" } : new[] { "none" };
         if (!expected.Contains(setup, StringComparer.Ordinal))
         {
             throw GuardSpiProtocol.Error($"create returned passwordSetup '{setup}' but '{string.Join("|", expected)}' was expected", 201, body);
@@ -491,6 +505,51 @@ public sealed class GuardSpiKeycloakAdminClient : StandardKeycloakAdminClient
         {
             throw Failure(status, body, "delete");
         }
+    }
+
+    /// <summary>Grants and/or revokes allowlisted media roles on a Keycloak user via <c>POST /users/{sub}/media-roles</c>.</summary>
+    /// <inheritdoc />
+    public override async Task<GuardSpiVerdict> UpdateMediaRolesAsync(string sub, IReadOnlyList<string> grant, IReadOnlyList<string> revoke, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sub))
+        {
+            throw new ArgumentException("sub is required", nameof(sub));
+        }
+
+        var grantList = (grant ?? Array.Empty<string>()).Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => r.Trim()).Distinct(StringComparer.Ordinal).ToList();
+        var revokeList = (revoke ?? Array.Empty<string>()).Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => r.Trim()).Distinct(StringComparer.Ordinal).ToList();
+        if (grantList.Count == 0 && revokeList.Count == 0)
+        {
+            throw new ArgumentException("At least one role to grant or revoke is required.", nameof(grant));
+        }
+
+        var payload = new Dictionary<string, object>
+        {
+            ["grant"] = grantList,
+            ["revoke"] = revokeList
+        };
+        var (status, body) = await SendAsync(HttpMethod.Post, $"users/{Seg(sub)}/media-roles", payload, cancellationToken).ConfigureAwait(false);
+        if (status != HttpStatusCode.OK)
+        {
+            throw Failure(status, body, "media-roles");
+        }
+
+        GuardSpiVerdict verdict;
+        try
+        {
+            verdict = GuardSpiVerdict.FromWire(JsonSerializer.Deserialize<GuardSpiUserWire>(body, HttpHelpers.Json));
+        }
+        catch (Exception ex) when (ex is JsonException or KeycloakApiException)
+        {
+            throw GuardSpiProtocol.Error("media-roles returned a malformed user (" + ex.Message + ")", 200, body);
+        }
+
+        if (!string.Equals(verdict.User.Id, sub, StringComparison.Ordinal))
+        {
+            throw GuardSpiProtocol.Error($"media-roles returned user '{verdict.User.Id}' for '{sub}'", 200, body);
+        }
+
+        return verdict;
     }
 
     /// <summary>Parses a Guard SPI error body, or returns null when it is not one.</summary>

@@ -644,20 +644,21 @@ public sealed class InboundSyncService
         };
 
         GuardEvaluation? evaluation = null;
+        var adminMetadataOnly = input.IsAdministrator && !link.ShouldSyncStatus(input.IsAdministrator);
         if (!link.InboundSuspended)
         {
             try
             {
                 // One observation per subject per cycle: lookup and audit come from the same read.
-                // Linked administrators are observed to keep dashboard status (roles, enabled state) fresh,
-                // while InboundSyncPlanner.Plan still refuses every automatic disable, delete or Seerr change.
+                // Administrators with status sync off are still observed for fresh dashboard metadata,
+                // while InboundSyncPlanner.Plan refuses any automatic change for them.
                 var observed = await _guard.EvaluateObservedAsync(link.KeycloakSub, snapshot.Reader, cancellationToken).ConfigureAwait(false);
                 input.LookupStatus = observed.Lookup.Status;
                 input.KeycloakUser = observed.Lookup.User;
                 if (observed.Lookup.Status is KeycloakLookupStatus.Error or KeycloakLookupStatus.OtherNotFound)
                 {
                     var detail = observed.Lookup.Error ?? (observed.Lookup.HttpStatus is { } code ? "HTTP " + code : observed.Lookup.Status.ToString());
-                    if (input.IsAdministrator)
+                    if (adminMetadataOnly)
                     {
                         result.Notes.Add($"{jfUser.Username}: administrator metadata lookup skipped ({observed.Lookup.Status}: {detail}).");
                     }
@@ -675,7 +676,7 @@ public sealed class InboundSyncService
                     {
                         // Unknown roles must never read as "role removed".
                         input.LookupStatus = KeycloakLookupStatus.Error;
-                        if (input.IsAdministrator)
+                        if (adminMetadataOnly)
                         {
                             result.Notes.Add($"{jfUser.Username}: administrator roles could not be read ({string.Join("; ", evaluation.Blockers)}).");
                         }
@@ -694,7 +695,7 @@ public sealed class InboundSyncService
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 input.LookupStatus = KeycloakLookupStatus.Error;
-                if (input.IsAdministrator)
+                if (adminMetadataOnly)
                 {
                     result.Notes.Add($"{jfUser.Username}: administrator metadata lookup failed ({ex.Message}).");
                 }
@@ -1062,9 +1063,16 @@ public sealed class InboundSyncService
             return "the Jellyfin user no longer exists";
         }
 
-        if (user.HasPermission(PermissionKind.IsAdministrator))
+        var isAdmin = user.HasPermission(PermissionKind.IsAdministrator);
+        var adminStatusAction = action.Kind is SyncActionKind.Disable or SyncActionKind.Enable;
+        if (isAdmin && (!adminStatusAction || link.SyncStatusFromKeycloak != true))
         {
             return "the Jellyfin user is an administrator";
+        }
+
+        if (!link.ShouldSyncStatus(isAdmin))
+        {
+            return "automatic status sync is off for this account";
         }
 
         if (!string.Equals(user.AuthenticationProviderId, KeycloakAuthenticationProvider.ProviderId, StringComparison.Ordinal))
@@ -1245,6 +1253,11 @@ public sealed class InboundSyncService
     private async Task RevokeSeerrIfAnyAsync(PlannedAction action, PluginConfiguration config, CancellationToken cancellationToken)
     {
         if (!_seerr.IsConfigured)
+        {
+            return;
+        }
+
+        if (_userManager.GetUserById(action.JellyfinUserId)?.HasPermission(PermissionKind.IsAdministrator) == true)
         {
             return;
         }
