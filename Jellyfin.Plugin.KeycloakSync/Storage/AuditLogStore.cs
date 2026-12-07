@@ -25,6 +25,16 @@ public sealed class AuditLogStore
     /// <summary>Rotated generations kept.</summary>
     public const int Generations = 3;
 
+    /// <summary>Maximum throttled entries per event name per minute.</summary>
+    public const int ThrottleBudgetPerMinute = 30;
+
+    /// <summary>Minimum time between two throttled entries with the same key.</summary>
+    public static readonly TimeSpan ThrottleInterval = TimeSpan.FromMinutes(1);
+
+    private readonly object _throttleGate = new();
+    private readonly Dictionary<string, DateTime> _throttleLast = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _throttleBudget = new(StringComparer.Ordinal);
+    private DateTime _throttleWindowStart = DateTime.MinValue;
     private readonly string _path;
     private readonly ILogger<AuditLogStore> _logger;
     private bool _tightened;
@@ -76,6 +86,57 @@ public sealed class AuditLogStore
             KeycloakSub = sub,
             Shadow = shadow
         });
+
+    /// <summary>
+    /// Queues an entry for an event that unauthenticated callers can trigger at will (rejected
+    /// webhooks, rate-limited sign-ins). At most one entry per <paramref name="throttleKey"/> per
+    /// <see cref="ThrottleInterval"/>, and at most <see cref="ThrottleBudgetPerMinute"/> throttled
+    /// entries per event per minute, so a flood can never rotate the real history out of the log.
+    /// </summary>
+    /// <param name="throttleKey">What repeats (e.g. the remote address).</param>
+    /// <param name="eventName">Event name.</param>
+    /// <param name="message">Message.</param>
+    /// <param name="severity">Severity.</param>
+    /// <param name="jellyfinUserId">Jellyfin user id.</param>
+    /// <param name="username">Username.</param>
+    /// <returns>Whether the entry was queued.</returns>
+    public bool WriteThrottled(string throttleKey, string eventName, string message, string severity = "warning", Guid? jellyfinUserId = null, string? username = null)
+    {
+        var now = DateTime.UtcNow;
+        lock (_throttleGate)
+        {
+            if (now - _throttleWindowStart >= TimeSpan.FromMinutes(1))
+            {
+                _throttleWindowStart = now;
+                _throttleBudget.Clear();
+                foreach (var stale in _throttleLast.Where(p => now - p.Value >= ThrottleInterval).Select(p => p.Key).ToList())
+                {
+                    _throttleLast.Remove(stale);
+                }
+            }
+
+            var key = eventName + "|" + throttleKey;
+            if (_throttleLast.TryGetValue(key, out var last) && now - last < ThrottleInterval)
+            {
+                return false;
+            }
+
+            _throttleBudget.TryGetValue(eventName, out var used);
+            if (used >= ThrottleBudgetPerMinute)
+            {
+                return false;
+            }
+
+            _throttleBudget[eventName] = used + 1;
+            if (_throttleLast.Count < 10_000)
+            {
+                _throttleLast[key] = now;
+            }
+        }
+
+        Write(eventName, message, severity, jellyfinUserId, username);
+        return true;
+    }
 
     /// <summary>Drains queued entries to disk until cancelled.</summary>
     /// <param name="cancellationToken">Stops the loop.</param>

@@ -166,6 +166,8 @@ public sealed class HealthCheckService
             return items;
         }
 
+        AddTransportItems(config, items);
+
         // --- OIDC discovery & issuer
         OidcEndpoints? endpoints = null;
         try
@@ -357,6 +359,82 @@ public sealed class HealthCheckService
 
     private static HealthCheckItem Item(string id, string category, string title, HealthStatus status, string detail, string? remediation = null)
         => new() { Id = id, Category = category, Title = title, Status = status, Detail = detail, Remediation = remediation };
+
+    /// <summary>
+    /// Whether a host is only reachable inside a private network (loopback, RFC 1918 / ULA / link-local
+    /// addresses, or a single-label name such as a Docker service).
+    /// </summary>
+    /// <param name="host">The host.</param>
+    /// <returns>Whether it looks private.</returns>
+    internal static bool IsPrivateHost(string host)
+    {
+        if (string.IsNullOrEmpty(host))
+        {
+            return false;
+        }
+
+        if (System.Net.IPAddress.TryParse(host.Trim('[', ']'), out var ip))
+        {
+            if (ip.IsIPv4MappedToIPv6)
+            {
+                ip = ip.MapToIPv4();
+            }
+
+            if (System.Net.IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6UniqueLocal)
+            {
+                return true;
+            }
+
+            if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                return false;
+            }
+
+            var b = ip.GetAddressBytes();
+            return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254);
+        }
+
+        return !host.Contains('.', StringComparison.Ordinal)
+            || host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".lan", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".home.arpa", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Passwords (Direct Grants), client secrets and the Seerr API key travel on these connections.
+    private static void AddTransportItems(PluginConfiguration config, List<HealthCheckItem> items)
+    {
+        var endpoints = new List<(string Id, string Title, string? Url)>
+        {
+            ("transport-public", "Keycloak public URL", config.KeycloakPublicUrl),
+            ("transport-internal", "Keycloak back-channel URL", config.KeycloakInternalUrl)
+        };
+        if (config.EnableSeerrSync)
+        {
+            endpoints.Add(("transport-seerr", "Seerr URL", config.SeerrUrl));
+        }
+
+        foreach (var (id, title, url) in endpoints)
+        {
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)
+                || !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var usedForCalls = id != "transport-public" || string.IsNullOrWhiteSpace(config.KeycloakInternalUrl);
+            if (!usedForCalls)
+            {
+                // Only the issuer/links use it; users' browsers should still get HTTPS.
+                items.Add(Item(id, "Security", title + " uses HTTP", HealthStatus.Warn, uri.Host + " is plain HTTP; account links and the issuer advertised to users are unencrypted.", "Serve Keycloak over HTTPS publicly."));
+                continue;
+            }
+
+            items.Add(IsPrivateHost(uri.Host)
+                ? Item(id, "Security", title + " uses HTTP (private network)", HealthStatus.Info, uri.Host + " is plain HTTP on what looks like a private network. Passwords and secrets cross it unencrypted; keep that network trusted.")
+                : Item(id, "Security", title + " uses HTTP", HealthStatus.Warn, uri.Host + " is plain HTTP on a routable host: users' passwords, client secrets and API keys are sent unencrypted.", "Use an https:// URL, or a private back-channel URL (e.g. a Docker network)."));
+        }
+    }
 
     private async Task ProbeRopcAsync(HealthCheckRequest request, OidcEndpoints endpoints, PluginConfiguration config, List<HealthCheckItem> items, CancellationToken cancellationToken)
     {

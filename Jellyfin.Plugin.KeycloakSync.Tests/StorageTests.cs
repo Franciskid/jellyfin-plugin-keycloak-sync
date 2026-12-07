@@ -189,6 +189,33 @@ public sealed class StorageTests : IDisposable
     }
 
     [Fact]
+    public void AuditLogStore_WriteThrottled_LimitsRepeatsPerKey_AndCapsEachEventPerMinute()
+    {
+        var store = new AuditLogStore(_paths.Paths, NullLogger<AuditLogStore>.Instance);
+
+        Assert.True(store.WriteThrottled("203.0.113.7", "webhook.rejected", "bad signature"));
+        Assert.False(store.WriteThrottled("203.0.113.7", "webhook.rejected", "bad signature"));
+        Assert.True(store.WriteThrottled("203.0.113.7", "auth.ratelimited", "other event, own key"));
+
+        // A flood from many sources cannot exceed the per-event budget.
+        var accepted = 1 + Enumerable.Range(0, 500).Count(i => store.WriteThrottled("198.51.100." + i, "webhook.rejected", "flood"));
+        Assert.Equal(AuditLogStore.ThrottleBudgetPerMinute, accepted);
+    }
+
+    [Theory]
+    [InlineData("keycloak", true)]
+    [InlineData("127.0.0.1", true)]
+    [InlineData("192.168.1.20", true)]
+    [InlineData("172.20.0.5", true)]
+    [InlineData("[fd00::1]", true)]
+    [InlineData("auth.home.arpa", true)]
+    [InlineData("auth.example.com", false)]
+    [InlineData("203.0.113.10", false)]
+    [InlineData("172.32.0.1", false)]
+    public void HealthCheck_IsPrivateHost_ClassifiesBackChannelHosts(string host, bool expected)
+        => Assert.Equal(expected, Jellyfin.Plugin.KeycloakSync.Diagnostics.HealthCheckService.IsPrivateHost(host));
+
+    [Fact]
     public void SyncSuppressionRegistry_SuppressesUntilTtlExpires_AndSeparatesCreateFromDelete()
     {
         var time = new FakeTimeProvider();

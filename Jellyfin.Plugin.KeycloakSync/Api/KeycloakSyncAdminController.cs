@@ -93,6 +93,12 @@ public sealed class LinkFlagsRequest
 
     /// <summary>Gets or sets the per-account inbound status sync switch.</summary>
     public bool? SyncStatusFromKeycloak { get; set; }
+
+    /// <summary>
+    /// Gets or sets the typed confirmation. Turning <see cref="AllowKeycloakDelete"/> on requires
+    /// <see cref="KeycloakSyncAdminController.KeycloakDeletePhrase"/>.
+    /// </summary>
+    public string? Confirm { get; set; }
 }
 
 /// <summary>One row of the user matrix.</summary>
@@ -206,6 +212,9 @@ public class KeycloakSyncAdminController : ControllerBase
 
     /// <summary>Phrase that must be typed to approve a tripped circuit breaker.</summary>
     public const string ApprovePhrase = "APPROVE";
+
+    /// <summary>Phrase that must be typed to let a Jellyfin delete also delete the Keycloak account.</summary>
+    public const string KeycloakDeletePhrase = "DELETE IN KEYCLOAK";
 
     private readonly IUserManager _userManager;
     private readonly SecretStore _secrets;
@@ -718,6 +727,13 @@ public class KeycloakSyncAdminController : ControllerBase
         }
 
         var isAdmin = user.HasPermission(PermissionKind.IsAdministrator);
+        if (request.AllowKeycloakDelete == true && !link.AllowKeycloakDelete
+            && !string.Equals(request.Confirm?.Trim(), KeycloakDeletePhrase, StringComparison.Ordinal))
+        {
+            // A permanent, cross-system deletion is only ever armed by an explicit typed confirmation.
+            return BadRequest(new { error = $"Type \"{KeycloakDeletePhrase}\" to confirm that deleting this Jellyfin user also deletes their Keycloak account." });
+        }
+
         var enablingOutbound = request.AllowPasswordSyncToKeycloak == true || request.AllowKeycloakDelete == true;
         if (enablingOutbound)
         {
@@ -782,7 +798,7 @@ public class KeycloakSyncAdminController : ControllerBase
             return NotFound(new { error = "The user is not linked." });
         }
 
-        _audit.Write("user.flags", $"Switches updated: status sync={request.SyncStatusFromKeycloak?.ToString() ?? "unchanged"}, password sync={request.AllowPasswordSyncToKeycloak?.ToString() ?? "unchanged"}, Keycloak delete={request.AllowKeycloakDelete?.ToString() ?? "unchanged"}.", "info", id, user.Username);
+        _audit.Write(request.AllowKeycloakDelete == true && !link.AllowKeycloakDelete ? "user.flags_kc_delete_armed" : "user.flags", $"Switches updated: status sync={request.SyncStatusFromKeycloak?.ToString() ?? "unchanged"}, password sync={request.AllowPasswordSyncToKeycloak?.ToString() ?? "unchanged"}, Keycloak delete={request.AllowKeycloakDelete?.ToString() ?? "unchanged"}.", "info", id, user.Username);
         return Ok(_links.GetByJellyfinUserId(id));
     }
 

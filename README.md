@@ -68,6 +68,8 @@ To turn on password migration, direct role grants, account creation, and passwor
 - A latching circuit breaker halts enforcement if a cycle would delete more than one user or disable more than 10% of linked users inside the rolling window. Approving a halted batch requires quoting its plan hash.
 - Unknown usernames fail locally without calling Keycloak (when JIT is off), paired with per-username and per-IP rate limits so public sign-in attempts can't lock out other Keycloak users via brute-force detection.
 - PBKDF2 password hash import works only when creating a new media-only account in `/jellyfin-managed` through the Guard SPI, accepts only `PBKDF2-SHA512`, `PBKDF2-SHA256`, and `PBKDF2` within strict iteration and length bounds, scrubs local hashes on link, and never logs or echoes hash bytes.
+- Deleting a Keycloak account from Jellyfin is opt-in per user: the **Delete in KC** switch only turns on after you type `DELETE IN KEYCLOAK` (the server rejects the switch without that phrase), and Keycloak still refuses unless the account is media-only. Turning on hard deletion of Jellyfin users or Seerr users asks for the same kind of typed confirmation.
+- Sign-in failures that anyone can trigger (rate-limited attempts, unsigned webhooks) are logged at most once per source per minute, so a flood can't push real history out of the audit log.
 - Moving back is one button: **Revert all users to local sign-in** switches linked users back to Jellyfin's default provider, clears pending reset PINs, rotates their local password hashes so stale pre-migration passwords never work again, and suspends inbound sync.
 
 ## Known limits

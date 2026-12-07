@@ -383,15 +383,31 @@ public sealed class MediaUserProvisioningService
             return result;
         }
 
+        MutationResult link;
         try
         {
             var keycloakUser = new KeycloakUser { Id = sub, Username = kcUsername, Email = request.Email, Enabled = true };
-            var link = await _mutations.LinkAsync(jellyfinUserId, keycloakUser, createdByPlugin: true, initialPasswordDeadlineUtc: null, cancellationToken).ConfigureAwait(false);
-            if (!link.Success)
-            {
-                throw new InvalidOperationException(link.Message);
-            }
+            link = await _mutations.LinkAsync(jellyfinUserId, keycloakUser, createdByPlugin: true, initialPasswordDeadlineUtc: null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            link = MutationResult.Refused(ex.Message);
+        }
 
+        if (!link.Success)
+        {
+            result.Message = "Linking the existing Jellyfin user failed: " + link.Message + ". The new Keycloak user was rolled back (your Jellyfin user was not changed).";
+            // Roll back ONLY the newly created Keycloak user — never delete the existing Jellyfin user!
+            await RollbackAsync(mutator.Client, sub, jellyfinUserId: null, kcUsername).ConfigureAwait(false);
+            _audit.Write("provision.existing_failed", result.Message, "warning", jellyfinUserId, jfUser.Username, sub);
+            return result;
+        }
+
+        // From here on the existing Jellyfin user is linked and on Keycloak sign-in (its local hash is
+        // scrubbed): the new Keycloak account is its only way to sign in, so it is never rolled back.
+        // Deleting it would leave a link to a deleted account, which inbound sync would then disable.
+        try
+        {
             await _links.ReviseAsync(
                 jellyfinUserId,
                 l =>
@@ -405,19 +421,16 @@ public sealed class MediaUserProvisioningService
                     }
                 },
                 cancellationToken).ConfigureAwait(false);
-
-            result.Steps.Add(string.Equals(passwordSetup, "hash_imported", StringComparison.Ordinal)
-                ? $"Linked existing Jellyfin user '{jfUser.Username}'; their existing password was migrated to Keycloak (watch history and devices kept)."
-                : $"Linked existing Jellyfin user '{jfUser.Username}'; sign-in now uses the new Keycloak password (watch history and devices kept).");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            result.Message = "Linking the existing Jellyfin user failed: " + ex.Message + ". The new Keycloak user was rolled back (your Jellyfin user was not changed).";
-            // Roll back ONLY the newly created Keycloak user — never delete the existing Jellyfin user!
-            await RollbackAsync(mutator.Client, sub, jellyfinUserId: null, kcUsername).ConfigureAwait(false);
-            _audit.Write("provision.existing_failed", result.Message, "warning", jellyfinUserId, jfUser.Username, sub);
-            return result;
+            _logger.LogWarning(ex, "KeycloakSync: {User} is linked but its link details could not be saved; the next sync refreshes them.", jfUser.Username);
+            result.Steps.Add("Linked, but saving the link details failed (" + ex.Message + "); the next sync refreshes roles and media-only status. Check the password-sync switch on the Users tab.");
         }
+
+        result.Steps.Add(string.Equals(passwordSetup, "hash_imported", StringComparison.Ordinal)
+            ? $"Linked existing Jellyfin user '{jfUser.Username}'; their existing password was migrated to Keycloak (watch history and devices kept)."
+            : $"Linked existing Jellyfin user '{jfUser.Username}'; sign-in now uses the new Keycloak password (watch history and devices kept).");
 
         if (!isAdmin && request.GrantSeerr && _seerr.IsConfigured)
         {

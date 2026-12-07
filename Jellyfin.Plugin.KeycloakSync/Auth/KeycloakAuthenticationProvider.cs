@@ -333,7 +333,8 @@ public sealed class KeycloakAuthenticationProvider : IAuthenticationProvider, IR
         var decision = _rateLimiter.TryAcquire(key, clientIp, config.RateLimitPerUsername, config.RateLimitPerIp, TimeSpan.FromSeconds(Math.Max(10, config.RateLimitWindowSeconds)));
         if (!decision.Allowed)
         {
-            _audit.Write("auth.ratelimited", $"{decision.Reason} (retry in {Math.Ceiling(decision.RetryAfter.TotalSeconds)} s, ip {clientIp ?? "?"}).", "warning", userId, username);
+            // Throttled: anyone can trigger this, and it must not be able to rotate the audit history away.
+            _audit.WriteThrottled((clientIp ?? "?") + "|" + key.Trim().ToLowerInvariant(), "auth.ratelimited", $"{decision.Reason} (retry in {Math.Ceiling(decision.RetryAfter.TotalSeconds)} s, ip {clientIp ?? "?"}; repeats within a minute are not logged).", "warning", userId, username);
             throw Refuse("Too many sign-in attempts. Try again later.");
         }
     }

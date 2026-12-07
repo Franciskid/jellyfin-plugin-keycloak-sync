@@ -56,7 +56,7 @@ If `sync-state.json` cannot be read, inbound sync **halts** (it is never silentl
 | Setting | Default | Meaning |
 |---|---|---|
 | `ShadowMode` | on | Inbound sync only plans and logs. |
-| `EnableInboundHardDelete` | **off** | A confirmed Keycloak deletion only disables the Jellyfin user. When on, the user is deleted after `DeleteGracePeriodDays` (14). |
+| `EnableInboundHardDelete` | **off** | A confirmed Keycloak deletion only disables the Jellyfin user. When on, the user is deleted after `DeleteGracePeriodDays` (14). The dashboard asks for a typed confirmation before saving it on. Users confirmed deleted while it was off can be deleted on the first sync after you turn it on (still subject to the circuit breaker). |
 | `NotFoundConfirmationMinutes` | 5 | Minimum time between the two "User not found" observations (never less than 5 minutes, whatever is configured). |
 | `CircuitBreakerWindowMinutes` | 60 | Rolling window: destructive actions applied by any cycle within it count toward the breaker limits. |
 | `AllowUnresolvedAliasLogin` | **off** | When off, a sign-in name must be the Jellyfin username. When on, an unknown name may resolve to a linked user through its Keycloak username or email. |

@@ -516,9 +516,43 @@ export default function (view) {
     $('#ksEnableWebhooks').addEventListener('change', syncConditionalBoxes);
     $('#ksEnableSeerr').addEventListener('change', syncConditionalBoxes);
 
-    $('#ksConfigForm').addEventListener('submit', function (e) {
+    // Settings that permanently delete accounts are only turned on after a typed confirmation.
+    async function confirmDestructiveSettings() {
+        const current = state.config || {};
+        const turningOn = [];
+        const hardDelete = view.querySelector('[data-cfg="EnableInboundHardDelete"]');
+        if (hardDelete && hardDelete.checked && !current.EnableInboundHardDelete) {
+            turningOn.push({ el: hardDelete, html: '<li>Jellyfin users whose Keycloak account was deleted are <strong>permanently deleted</strong> after the grace period, with their watch history, devices and Seerr account. Accounts already past the grace period can be deleted on the next sync.</li>' });
+        }
+
+        const seerrDelete = view.querySelector('[data-cfg="SeerrDeleteOnRoleRemoval"]');
+        if (seerrDelete && seerrDelete.checked && !current.SeerrDeleteOnRoleRemoval) {
+            turningOn.push({ el: seerrDelete, html: '<li>Removing the Seerr role <strong>permanently deletes</strong> the Seerr user and all of its requests.</li>' });
+        }
+
+        if (!turningOn.length) {
+            return true;
+        }
+
+        const phrase = await confirmTyped(
+            'Turn on permanent deletion?',
+            '<p>You are turning on:</p><ul>' + turningOn.map(function (t) { return t.html; }).join('') + '</ul>',
+            'DELETE',
+            'Save');
+        if (!phrase) {
+            turningOn.forEach(function (t) { t.el.checked = false; });
+            return false;
+        }
+
+        return true;
+    }
+
+    $('#ksConfigForm').addEventListener('submit', async function (e) {
         e.preventDefault();
-        busy(null, saveConfig);
+        if (await confirmDestructiveSettings()) {
+            busy(null, saveConfig);
+        }
+
         return false;
     });
 
@@ -1126,14 +1160,35 @@ export default function (view) {
         await refreshUsersTab(false);
     }
 
-    $('#ksUserRows').addEventListener('change', function (e) {
+    $('#ksUserRows').addEventListener('change', async function (e) {
         if (!e.target.classList.contains('ks-flag')) {
             return;
         }
 
-        const id = e.target.closest('tr').getAttribute('data-id');
+        const checkbox = e.target;
+        const id = checkbox.closest('tr').getAttribute('data-id');
+        const flag = checkbox.getAttribute('data-flag');
         const body = {};
-        body[e.target.getAttribute('data-flag')] = e.target.checked;
+        body[flag] = checkbox.checked;
+        if (flag === 'AllowKeycloakDelete' && checkbox.checked) {
+            const user = findUser(id);
+            const kcName = user && user.link ? user.link.keycloakUsername : '';
+            const phrase = await confirmTyped(
+                'Delete the Keycloak account too?',
+                '<p>From now on, deleting <strong>' + escapeHtml(user ? user.username : '') + '</strong> in Jellyfin will also '
+                + '<strong>permanently delete</strong> their Keycloak account <strong>' + escapeHtml(kcName) + '</strong>. '
+                + 'This cannot be undone and affects every app that uses that Keycloak account.</p>'
+                + '<p class="ks-small ks-muted">Keycloak still refuses the delete if the account is not media-only.</p>',
+                'DELETE IN KEYCLOAK',
+                'Turn on');
+            if (!phrase) {
+                checkbox.checked = false;
+                return;
+            }
+
+            body.Confirm = phrase;
+        }
+
         busy(null, async function () {
             await api('POST', 'KeycloakSync/Users/' + id + '/Flags', body);
             toast('Saved.');

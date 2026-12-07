@@ -621,10 +621,27 @@ public sealed class UserMutationService
                 await _links.AddAsync(link, cancellationToken).ConfigureAwait(false);
                 // Scrub the old local password hash in the same write that hands sign-in to Keycloak,
                 // so stale local password hashes never linger in jellyfin.db once Keycloak takes over.
+                var previousPassword = user.Password;
+                var previousAuthProvider = user.AuthenticationProviderId;
+                var previousResetProvider = user.PasswordResetProviderId;
                 user.Password = CreateUnusableLocalHash();
                 user.AuthenticationProviderId = KeycloakAuthenticationProvider.ProviderId;
                 user.PasswordResetProviderId = KeycloakPasswordResetProvider.ProviderId;
-                await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
+                try
+                {
+                    await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // The switch did not persist: never leave a link behind for a user still on local
+                    // sign-in (a caller may roll back the Keycloak account next, and inbound sync would
+                    // then see a dangling link to a deleted account).
+                    user.Password = previousPassword;
+                    user.AuthenticationProviderId = previousAuthProvider;
+                    user.PasswordResetProviderId = previousResetProvider;
+                    await _links.RemoveAsync(jellyfinUserId, CancellationToken.None).ConfigureAwait(false);
+                    throw;
+                }
                 var message = isAdmin
                     ? $"Linked administrator to Keycloak user {keycloakUser.Username} for sign-in (auto-disable, auto-delete and outbound Keycloak writes stay blocked)."
                     : $"Linked to Keycloak user {keycloakUser.Username}; sign-in now goes through Keycloak.";

@@ -160,6 +160,22 @@ public sealed class UserMutationServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Link_WhenSavingTheUserFails_LeavesNoLinkBehind()
+    {
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: false), OldLocalHash);
+        _users.Setup(u => u.UpdateUserAsync(It.IsAny<User>())).ThrowsAsync(new IOException("database is locked"));
+        var mutations = Build();
+
+        await Assert.ThrowsAsync<IOException>(() => mutations.LinkAsync(alice.Id, new KeycloakUser { Id = "sub-alice", Username = "alice", Enabled = true }, false, null, CancellationToken.None));
+
+        // No dangling link: inbound sync can never act on a link whose Keycloak account a caller then rolls back.
+        Assert.Null(_links.GetByJellyfinUserId(alice.Id));
+        Assert.Null(_links.GetBySub("sub-alice"));
+        Assert.Equal(OldLocalHash, _db[alice.Id].Password);
+        Assert.Equal(UserMutationService.DefaultAuthenticationProviderId, _db[alice.Id].AuthenticationProviderId);
+    }
+
+    [Fact]
     public async Task Link_AndSwitchProvider_AllowAdminOnlyWhenAnotherEnabledLocalAdminRemains()
     {
         var admin1 = Seed(UserFactory.Create("francois", keycloakProvider: false, isAdmin: true), OldLocalHash);

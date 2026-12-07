@@ -114,7 +114,7 @@ public class KeycloakWebhookController : ControllerBase
         if (!verification.IsValid)
         {
             _logger.LogWarning("KeycloakSync: rejected webhook from {Remote}: {Error}", HttpContext.Connection.RemoteIpAddress, verification.Error);
-            _audit.Write("webhook.rejected", "Rejected webhook: " + verification.Error, "warning");
+            _audit.WriteThrottled(HttpContext.Connection.RemoteIpAddress?.ToString() ?? "?", "webhook.rejected", "Rejected webhook from " + (HttpContext.Connection.RemoteIpAddress?.ToString() ?? "?") + ": " + verification.Error + " (repeats within a minute are not logged).");
             return Unauthorized();
         }
 

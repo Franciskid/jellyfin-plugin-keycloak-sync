@@ -2,7 +2,7 @@
     {
         "guid": "969647d3-d729-49cb-910a-2d2918bf6238",
         "name": "Keycloak Sync",
-        "description": "Authenticates Jellyfin users against Keycloak with a normal username and password, so TV, mobile, desktop and web clients all keep working. Keeps Jellyfin (and optionally Seerr) in step with Keycloak: removing the jellyfin-user role disables the account without unpairing devices, and deletions go through a grace period, two observations and a circuit breaker. Starts in Shadow Mode, ships a one-file Keycloak Partial Import, a health check matrix, a dry-run simulator and a one-click revert to local passwords.",
+        "description": "Authenticates Jellyfin users against Keycloak with a normal username and password, so TV, mobile, desktop and web clients all keep working. Keeps Jellyfin (and optionally Seerr) in step with Keycloak: removing the jellyfin-user role disables the account without unpairing devices, and deletions go through a grace period, two observations and a circuit breaker. With the optional Guard SPI it can also migrate existing Jellyfin users to Keycloak with their current passwords, grant media roles, and sync passwords for media-only accounts. Starts in Shadow Mode, ships a one-file Keycloak Partial Import, a health check matrix, a dry-run simulator and a one-click revert to local passwords.",
         "overview": "Sign in to Jellyfin with Keycloak accounts on every client, with safe Keycloak to Jellyfin and Seerr sync.",
         "owner": "Franciskid",
         "category": "Authentication",
@@ -10,11 +10,11 @@
         "versions": [
             {
                 "version": "1.0.0.0",
-                "changelog": "For Jellyfin 12.\n\nFirst release: Keycloak sign-in for every Jellyfin client, read-only Keycloak sync with Shadow Mode, health check matrix, dry-run simulator, Seerr access sync, and revert-all-to-local-auth.",
+                "changelog": "For Jellyfin 12.\n\nFirst release: Keycloak sign-in for every Jellyfin client, Keycloak to Jellyfin and Seerr sync with Shadow Mode and a circuit breaker, existing-user migration with password hash import, direct media-role grants and per-user password sync through the optional Guard SPI, health check matrix, dry-run simulator, and revert-all-to-local-auth.",
                 "targetAbi": "12.0.0.0",
                 "sourceUrl": "https://github.com/Franciskid/jellyfin-plugin-keycloak-sync/releases/download/v1.0.0.0/keycloak-sync_1.0.0.0.zip",
-                "checksum": "d75f8d6d6ab30e282861b00d71cdb54f",
-                "timestamp": "2026-12-06T00:00:00Z"
+                "checksum": "b28be829ea3bb38821bf0beb7be5927a",
+                "timestamp": "2026-12-07T00:00:00Z"
             }
         ]
     }
