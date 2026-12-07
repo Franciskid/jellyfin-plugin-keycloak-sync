@@ -13,6 +13,7 @@ using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.KeycloakSync.Auth;
 using Jellyfin.Plugin.KeycloakSync.Keycloak;
 using Jellyfin.Plugin.KeycloakSync.Models;
+using Jellyfin.Plugin.KeycloakSync.Security;
 using Jellyfin.Plugin.KeycloakSync.Seerr;
 using Jellyfin.Plugin.KeycloakSync.Storage;
 using MediaBrowser.Controller.Devices;
@@ -619,12 +620,13 @@ public sealed class UserMutationService
                 };
 
                 await _links.AddAsync(link, cancellationToken).ConfigureAwait(false);
-                // Scrub the old local password hash in the same write that hands sign-in to Keycloak,
-                // so stale local password hashes never linger in jellyfin.db once Keycloak takes over.
-                var previousPassword = user.Password;
+                // The user's own local password hash is kept: while the account is on the Keycloak
+                // provider, Jellyfin never checks it (and a missing plugin falls back to Jellyfin's
+                // invalid provider, not the default one). Keeping it lets "Use local" give the user
+                // back the exact password they had, in Jellyfin and in every app that signs in
+                // through Jellyfin, such as Seerr.
                 var previousAuthProvider = user.AuthenticationProviderId;
                 var previousResetProvider = user.PasswordResetProviderId;
-                user.Password = CreateUnusableLocalHash();
                 user.AuthenticationProviderId = KeycloakAuthenticationProvider.ProviderId;
                 user.PasswordResetProviderId = KeycloakPasswordResetProvider.ProviderId;
                 try
@@ -636,19 +638,20 @@ public sealed class UserMutationService
                     // The switch did not persist: never leave a link behind for a user still on local
                     // sign-in (a caller may roll back the Keycloak account next, and inbound sync would
                     // then see a dangling link to a deleted account).
-                    user.Password = previousPassword;
                     user.AuthenticationProviderId = previousAuthProvider;
                     user.PasswordResetProviderId = previousResetProvider;
                     await _links.RemoveAsync(jellyfinUserId, CancellationToken.None).ConfigureAwait(false);
                     throw;
                 }
+                var keepsLocal = HasRestorableLocalPassword(user, link);
                 var message = isAdmin
                     ? $"Linked administrator to Keycloak user {keycloakUser.Username} for sign-in (auto-disable, auto-delete and outbound Keycloak writes stay blocked)."
                     : $"Linked to Keycloak user {keycloakUser.Username}; sign-in now goes through Keycloak.";
                 _audit.Write("user.linked", message, "info", user.Id, user.Username, keycloakUser.Id);
+                var undo = keepsLocal ? " Use local gives them back their current Jellyfin password." : string.Empty;
                 return MutationResult.Ok(isAdmin
-                    ? "Linked administrator to Keycloak sign-in. Auto-disable, auto-delete and outbound Keycloak writes stay blocked."
-                    : "Linked. This user now signs in with their Keycloak password.");
+                    ? "Linked administrator to Keycloak sign-in: they now sign in to Jellyfin and Seerr with their Keycloak password. Auto-disable, auto-delete and outbound Keycloak writes stay blocked." + undo
+                    : "Linked: this user now signs in to Jellyfin and Seerr with their Keycloak password." + undo);
             }
         }
         finally
@@ -661,20 +664,41 @@ public sealed class UserMutationService
     /// <param name="jellyfinUserId">The user.</param>
     /// <param name="cancellationToken">Cancellation.</param>
     /// <returns>The outcome.</returns>
-    public async Task<MutationResult> UnlinkAsync(Guid jellyfinUserId, CancellationToken cancellationToken)
+    public Task<MutationResult> UnlinkAsync(Guid jellyfinUserId, CancellationToken cancellationToken)
+        => UnlinkAsync(jellyfinUserId, restorePreviousPassword: false, cancellationToken);
+
+    /// <summary>Unlinks a user and switches it back to local sign-in.</summary>
+    /// <param name="jellyfinUserId">The user.</param>
+    /// <param name="restorePreviousPassword">
+    /// When true and the user still has their own Jellyfin password from before linking, that password
+    /// works again; otherwise the user gets a fresh random password.
+    /// </param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The outcome.</returns>
+    public async Task<MutationResult> UnlinkAsync(Guid jellyfinUserId, bool restorePreviousPassword, CancellationToken cancellationToken)
     {
         using (await _locks.AcquireAsync(jellyfinUserId, cancellationToken).ConfigureAwait(false))
         {
             var user = _userManager.GetUserById(jellyfinUserId);
+            var restored = false;
             if (user is not null && (IsOurs(user) || _links.GetByJellyfinUserId(jellyfinUserId)?.RevertPending == true))
             {
-                if (await RevertUserUnlockedAsync(user, null, cancellationToken).ConfigureAwait(false) is { } refused)
+                var outcome = await SwitchToLocalUnlockedAsync(user, null, restorePreviousPassword, cancellationToken).ConfigureAwait(false);
+                if (outcome.Refused is { } refused)
                 {
                     return refused;
                 }
+
+                restored = outcome.Restored;
             }
 
             var removed = await _links.RemoveAsync(jellyfinUserId, cancellationToken).ConfigureAwait(false);
+            if (restored)
+            {
+                _audit.Write("user.unlinked", "Unlinked; local sign-in restored with the user's own Jellyfin password from before linking.", "warning", jellyfinUserId, user?.Username, removed?.KeycloakSub);
+                return MutationResult.Ok("Unlinked. They sign in to Jellyfin and Seerr with the Jellyfin password they had before linking.");
+            }
+
             _audit.Write("user.unlinked", "Unlinked; local sign-in restored with a new random password (set one in Dashboard > Users).", "warning", jellyfinUserId, user?.Username, removed?.KeycloakSub);
             return MutationResult.Ok("Unlinked. Set a new local password for this user in Dashboard > Users.");
         }
@@ -685,7 +709,19 @@ public sealed class UserMutationService
     /// <param name="toKeycloak">Target.</param>
     /// <param name="cancellationToken">Cancellation.</param>
     /// <returns>The outcome.</returns>
-    public async Task<MutationResult> SwitchProviderAsync(Guid jellyfinUserId, bool toKeycloak, CancellationToken cancellationToken)
+    public Task<MutationResult> SwitchProviderAsync(Guid jellyfinUserId, bool toKeycloak, CancellationToken cancellationToken)
+        => SwitchProviderAsync(jellyfinUserId, toKeycloak, restorePreviousPassword: false, cancellationToken);
+
+    /// <summary>Switches a linked user between Keycloak and local sign-in.</summary>
+    /// <param name="jellyfinUserId">The user.</param>
+    /// <param name="toKeycloak">Target.</param>
+    /// <param name="restorePreviousPassword">
+    /// For a switch to local sign-in: when true and the user still has their own Jellyfin password from
+    /// before linking, that password works again; otherwise the user gets a fresh random password.
+    /// </param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The outcome.</returns>
+    public async Task<MutationResult> SwitchProviderAsync(Guid jellyfinUserId, bool toKeycloak, bool restorePreviousPassword, CancellationToken cancellationToken)
     {
         if (toKeycloak)
         {
@@ -724,7 +760,7 @@ public sealed class UserMutationService
                         return pinError;
                     }
 
-                    user.Password = CreateUnusableLocalHash();
+                    // The local hash is kept (never checked while on Keycloak) so "Use local" can give it back.
                     user.AuthenticationProviderId = KeycloakAuthenticationProvider.ProviderId;
                     user.PasswordResetProviderId = KeycloakPasswordResetProvider.ProviderId;
                     await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
@@ -738,9 +774,16 @@ public sealed class UserMutationService
                     return MutationResult.Ok("Already on local sign-in.", changed: false);
                 }
 
-                if (await RevertUserUnlockedAsync(user, "switched to local sign-in", cancellationToken).ConfigureAwait(false) is { } refused)
+                var outcome = await SwitchToLocalUnlockedAsync(user, "switched to local sign-in", restorePreviousPassword, cancellationToken).ConfigureAwait(false);
+                if (outcome.Refused is { } refused)
                 {
                     return refused;
+                }
+
+                if (outcome.Restored)
+                {
+                    _audit.Write("user.provider", "Switched to local sign-in with the user's own Jellyfin password from before linking.", "warning", user.Id, user.Username);
+                    return MutationResult.Ok("Switched to local sign-in. They sign in to Jellyfin and Seerr with the Jellyfin password they had before linking.");
                 }
 
                 _audit.Write("user.provider", "Switched to local sign-in with a new random password.", "warning", user.Id, user.Username);
@@ -895,6 +938,43 @@ public sealed class UserMutationService
     /// replaced before the account ever reaches <c>DefaultAuthenticationProvider</c>.
     /// </summary>
     /// <returns>The hash string.</returns>
+    /// <summary>
+    /// Whether the stored local hash is the user's own Jellyfin password from before linking: a real
+    /// Jellyfin PBKDF2 hash, not one of the plugin's unusable or random ones, on a user that was on
+    /// Jellyfin's default sign-in before the link.
+    /// </summary>
+    /// <param name="user">The user.</param>
+    /// <param name="link">The user's link, if any.</param>
+    /// <returns>True when switching back to local sign-in can keep that password.</returns>
+    internal static bool HasRestorableLocalPassword(User user, LinkRecord? link)
+    {
+        if (link is null || link.RevertPending || !JellyfinPasswordHashParser.CanMigrate(user.Password) || IsUnusableLocalHash(user.Password))
+        {
+            return false;
+        }
+
+        if (link.PreviousAuthenticationProviderId is { Length: > 0 } previous
+            && !previous.EndsWith(".DefaultAuthenticationProvider", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return !string.Equals(link.RandomLocalPasswordFingerprint, Fingerprint(user.Password), StringComparison.Ordinal);
+    }
+
+    /// <summary>Whether a stored hash is one the plugin generated to be unusable (64-byte salt and key).</summary>
+    /// <param name="hash">The stored hash.</param>
+    /// <returns>True for the plugin's own unusable hashes.</returns>
+    internal static bool IsUnusableLocalHash(string? hash)
+    {
+        // Jellyfin salts are 16 bytes; only CreateUnusableLocalHash writes a 64-byte salt.
+        var parts = hash?.Split('$');
+        return parts is { Length: 5 } && parts[1] == "PBKDF2-SHA512" && parts[3].Length == 128 && parts[4].Length == 128;
+    }
+
+    private static string? Fingerprint(string? hash)
+        => string.IsNullOrEmpty(hash) ? null : Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(hash)));
+
     internal static string CreateUnusableLocalHash()
         => "$PBKDF2-SHA512$iterations=210000$" + Convert.ToHexString(RandomNumberGenerator.GetBytes(64)) + "$" + Convert.ToHexString(RandomNumberGenerator.GetBytes(64));
 
@@ -975,6 +1055,34 @@ public sealed class UserMutationService
     // between leaves the account disabled (or with an unusable hash) and RevertPending set; Revert-All /
     // Unlink finish it. Returns null on success, or the refusal when a PIN file could not be cleared
     // (nothing has been written then).
+    // Back to local sign-in. With restorePreviousPassword and a restorable hash, only the provider ids
+    // change, in one write, so the user's own Jellyfin password works again; otherwise the random-password
+    // revert below runs. Restored is true only when the user's own password was kept.
+    private async Task<(MutationResult? Refused, bool Restored)> SwitchToLocalUnlockedAsync(User user, string? suspendReason, bool restorePreviousPassword, CancellationToken cancellationToken)
+    {
+        var link = _links.GetByJellyfinUserId(user.Id);
+        if (!restorePreviousPassword || !HasRestorableLocalPassword(user, link))
+        {
+            return (await RevertUserUnlockedAsync(user, suspendReason, cancellationToken).ConfigureAwait(false), false);
+        }
+
+        if (InvalidateLocalResetPinsStrict(user) is { } pinError)
+        {
+            return (pinError, false);
+        }
+
+        if (suspendReason is not null)
+        {
+            await _links.ReviseAsync(user.Id, l => { l.InboundSuspended = true; l.InboundSuspendedReason = suspendReason; }, cancellationToken).ConfigureAwait(false);
+        }
+
+        var (authId, resetId) = ResolveDefaultProviderIds();
+        user.AuthenticationProviderId = authId;
+        user.PasswordResetProviderId = resetId;
+        await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
+        return (null, true);
+    }
+
     private async Task<MutationResult?> RevertUserUnlockedAsync(User user, string? suspendReason, CancellationToken cancellationToken)
     {
         // Pending local reset PINs must be gone BEFORE the account reaches the default reset provider,
@@ -1036,7 +1144,8 @@ public sealed class UserMutationService
 
         if (link is not null)
         {
-            await _links.ReviseAsync(userId, l => { l.RevertPending = false; l.RevertWasEnabled = null; }, cancellationToken).ConfigureAwait(false);
+            var randomFingerprint = Fingerprint(fresh.Password);
+            await _links.ReviseAsync(userId, l => { l.RevertPending = false; l.RevertWasEnabled = null; l.RandomLocalPasswordFingerprint = randomFingerprint; }, cancellationToken).ConfigureAwait(false);
         }
 
         return null;

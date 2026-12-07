@@ -32,6 +32,7 @@ public sealed class UserMutationServiceTests : IDisposable
 {
     private const string OldLocalHash = "$PBKDF2-SHA512$iterations=210000$OLD$PRE-MIGRATION-HASH";
     private const string RotatedHash = "$PBKDF2-SHA512$iterations=210000$NEW$ROTATED-BY-JELLYFIN";
+    private static readonly string RealJellyfinHash = "$PBKDF2-SHA512$iterations=210000$" + new string('A', 32) + "$" + new string('B', 128);
 
     private readonly PluginConfigFixture _pluginFixture;
     private readonly TempPluginPaths _temp = new();
@@ -173,6 +174,90 @@ public sealed class UserMutationServiceTests : IDisposable
         Assert.Null(_links.GetBySub("sub-alice"));
         Assert.Equal(OldLocalHash, _db[alice.Id].Password);
         Assert.Equal(UserMutationService.DefaultAuthenticationProviderId, _db[alice.Id].AuthenticationProviderId);
+    }
+
+    [Fact]
+    public async Task Link_KeepsTheUsersOwnPassword_AndUseLocalGivesItBackInOneWrite()
+    {
+        Seed(UserFactory.Create("admin", keycloakProvider: false, isAdmin: true));
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: false), RealJellyfinHash);
+        var mutations = Build();
+
+        var linked = await mutations.LinkAsync(alice.Id, new KeycloakUser { Id = "sub-alice", Username = "alice", Enabled = true }, false, null, CancellationToken.None);
+
+        Assert.True(linked.Success, linked.Message);
+        Assert.Contains("Seerr", linked.Message, StringComparison.Ordinal);
+        Assert.Equal(KeycloakAuthenticationProvider.ProviderId, _db[alice.Id].AuthenticationProviderId);
+        Assert.Equal(RealJellyfinHash, _db[alice.Id].Password);
+        Assert.True(UserMutationService.HasRestorableLocalPassword(_db[alice.Id], _links.GetByJellyfinUserId(alice.Id)));
+
+        _writes.Clear();
+        var local = await mutations.SwitchProviderAsync(alice.Id, toKeycloak: false, restorePreviousPassword: true, CancellationToken.None);
+
+        Assert.True(local.Success, local.Message);
+        Assert.Contains("before linking", local.Message, StringComparison.Ordinal);
+        Assert.Equal(UserMutationService.DefaultAuthenticationProviderId, _db[alice.Id].AuthenticationProviderId);
+        Assert.Equal(RealJellyfinHash, _db[alice.Id].Password);
+        Assert.False(_db[alice.Id].HasPermission(PermissionKind.IsDisabled));
+        Assert.DoesNotContain(_writes, w => w.Op == "change-password");
+        Assert.Single(_writes);
+        Assert.True(_links.GetByJellyfinUserId(alice.Id)!.InboundSuspended);
+    }
+
+    [Fact]
+    public async Task UseLocal_NeverOffersARandomOrPluginHashBackAsThePreviousPassword()
+    {
+        Seed(UserFactory.Create("admin", keycloakProvider: false, isAdmin: true));
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: false), RealJellyfinHash);
+        var changes = 0;
+        _users.Setup(u => u.ChangePassword(It.IsAny<Guid>(), It.IsAny<string>())).Returns((Guid id, string _) =>
+        {
+            changes++;
+            _db[id].Password = "$PBKDF2-SHA512$iterations=210000$" + new string((char)('A' + changes), 32) + "$" + new string('C', 128);
+            Record("change-password", _db[id]);
+            return Task.CompletedTask;
+        });
+        var mutations = Build();
+        await mutations.LinkAsync(alice.Id, new KeycloakUser { Id = "sub-alice", Username = "alice", Enabled = true }, false, null, CancellationToken.None);
+
+        // Without the restore option: random password, as before.
+        await mutations.SwitchProviderAsync(alice.Id, toKeycloak: false, restorePreviousPassword: false, CancellationToken.None);
+        Assert.Equal(1, changes);
+        Assert.NotEqual(RealJellyfinHash, _db[alice.Id].Password);
+
+        // Back to Keycloak, then local again with the restore option: the random hash is recognized and rotated again.
+        await mutations.SwitchProviderAsync(alice.Id, toKeycloak: true, CancellationToken.None);
+        Assert.False(UserMutationService.HasRestorableLocalPassword(_db[alice.Id], _links.GetByJellyfinUserId(alice.Id)));
+        var again = await mutations.SwitchProviderAsync(alice.Id, toKeycloak: false, restorePreviousPassword: true, CancellationToken.None);
+        Assert.True(again.Success, again.Message);
+        Assert.Equal(2, changes);
+        Assert.Contains("Set a new password", again.Message, StringComparison.Ordinal);
+
+        // A hash the plugin generated is never "the user's password".
+        var unusable = UserMutationService.CreateUnusableLocalHash();
+        Assert.True(UserMutationService.IsUnusableLocalHash(unusable));
+        Assert.False(UserMutationService.IsUnusableLocalHash(RealJellyfinHash));
+        var bob = Seed(UserFactory.Create("bob", keycloakProvider: true), unusable);
+        var bobLink = new LinkRecord { JellyfinUserId = bob.Id, KeycloakSub = "sub-bob", KeycloakUsername = "bob", PreviousAuthenticationProviderId = UserMutationService.DefaultAuthenticationProviderId };
+        Assert.False(UserMutationService.HasRestorableLocalPassword(bob, bobLink));
+        Assert.False(UserMutationService.HasRestorableLocalPassword(alice, null));
+    }
+
+    [Fact]
+    public async Task Unlink_WithRestore_KeepsTheUsersOwnPassword_AndRemovesTheLink()
+    {
+        Seed(UserFactory.Create("admin", keycloakProvider: false, isAdmin: true));
+        var alice = Seed(UserFactory.Create("alice", keycloakProvider: false), RealJellyfinHash);
+        var mutations = Build();
+        await mutations.LinkAsync(alice.Id, new KeycloakUser { Id = "sub-alice", Username = "alice", Enabled = true }, false, null, CancellationToken.None);
+
+        var result = await mutations.UnlinkAsync(alice.Id, restorePreviousPassword: true, CancellationToken.None);
+
+        Assert.True(result.Success, result.Message);
+        Assert.Null(_links.GetByJellyfinUserId(alice.Id));
+        Assert.Equal(RealJellyfinHash, _db[alice.Id].Password);
+        Assert.Equal(UserMutationService.DefaultAuthenticationProviderId, _db[alice.Id].AuthenticationProviderId);
+        Assert.DoesNotContain(_writes, w => w.Op == "change-password");
     }
 
     [Fact]

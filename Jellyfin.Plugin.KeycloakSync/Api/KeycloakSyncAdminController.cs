@@ -21,6 +21,7 @@ using MediaBrowser.Controller.Library;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 
 namespace Jellyfin.Plugin.KeycloakSync.Api;
 
@@ -80,6 +81,22 @@ public sealed class ProviderSwitchRequest
 {
     /// <summary>Gets or sets a value indicating whether the target is Keycloak (false = local).</summary>
     public bool ToKeycloak { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether a switch to local sign-in keeps the user's own Jellyfin
+    /// password from before linking (when it is still stored) instead of setting a random one.
+    /// </summary>
+    public bool RestorePreviousPassword { get; set; }
+}
+
+/// <summary>Unlink options.</summary>
+public sealed class UnlinkRequest
+{
+    /// <summary>
+    /// Gets or sets a value indicating whether the user keeps their own Jellyfin password from before
+    /// linking (when it is still stored) instead of getting a random one.
+    /// </summary>
+    public bool RestorePreviousPassword { get; set; }
 }
 
 /// <summary>Per-user flag update.</summary>
@@ -139,6 +156,12 @@ public sealed class UserMatrixRow
 
     /// <summary>Gets or sets a value indicating whether automatic status sync from Keycloak is active for this user.</summary>
     public bool SyncStatusEnabled { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether switching this linked user back to local sign-in can give
+    /// them back their own Jellyfin password from before linking.
+    /// </summary>
+    public bool CanRestoreLocalPassword { get; set; }
 }
 
 /// <summary>An unlinked Jellyfin user whose username matches an existing unlinked Keycloak account.</summary>
@@ -668,12 +691,13 @@ public class KeycloakSyncAdminController : ControllerBase
 
     /// <summary>Removes a link (the user goes back to local sign-in).</summary>
     /// <param name="id">Jellyfin user id.</param>
+    /// <param name="request">Options (optional body).</param>
     /// <param name="cancellationToken">Cancellation.</param>
     /// <returns>The outcome.</returns>
     [HttpPost("Users/{id}/Unlink")]
     [ProducesResponseType(StatusCodes.Status200OK)]
-    public async Task<ActionResult<MutationResult>> Unlink([FromRoute] Guid id, CancellationToken cancellationToken)
-        => Ok(await _mutations.UnlinkAsync(id, cancellationToken).ConfigureAwait(false));
+    public async Task<ActionResult<MutationResult>> Unlink([FromRoute] Guid id, [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] UnlinkRequest? request, CancellationToken cancellationToken)
+        => Ok(await _mutations.UnlinkAsync(id, request?.RestorePreviousPassword == true, cancellationToken).ConfigureAwait(false));
 
     /// <summary>Switches a linked user between Keycloak and local sign-in.</summary>
     /// <param name="id">Jellyfin user id.</param>
@@ -683,7 +707,7 @@ public class KeycloakSyncAdminController : ControllerBase
     [HttpPost("Users/{id}/Provider")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<ActionResult<MutationResult>> SwitchProvider([FromRoute] Guid id, [FromBody] ProviderSwitchRequest request, CancellationToken cancellationToken)
-        => Ok(await _mutations.SwitchProviderAsync(id, request.ToKeycloak, cancellationToken).ConfigureAwait(false));
+        => Ok(await _mutations.SwitchProviderAsync(id, request.ToKeycloak, request.RestorePreviousPassword, cancellationToken).ConfigureAwait(false));
 
     /// <summary>Syncs one linked user now.</summary>
     /// <param name="id">Jellyfin user id.</param>
@@ -1033,7 +1057,8 @@ public class KeycloakSyncAdminController : ControllerBase
             CanLinkToKeycloak = canLink,
             CannotLinkReason = cannotLinkReason,
             HasMigratablePassword = link is null && !IsOurs(user) && JellyfinPasswordHashParser.CanMigrate(user.Password),
-            SyncStatusEnabled = link?.ShouldSyncStatus(isAdmin) ?? !isAdmin
+            SyncStatusEnabled = link?.ShouldSyncStatus(isAdmin) ?? !isAdmin,
+            CanRestoreLocalPassword = UserMutationService.HasRestorableLocalPassword(user, link)
         };
     }
 

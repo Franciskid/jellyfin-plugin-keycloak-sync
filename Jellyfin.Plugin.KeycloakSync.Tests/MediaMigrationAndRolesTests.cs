@@ -354,7 +354,7 @@ public sealed class MediaMigrationAndRolesTests : IDisposable
         Assert.False(refusedBlank.Success);
         Assert.Contains("migratable", refusedBlank.Message, StringComparison.OrdinalIgnoreCase);
 
-        // 2. Real PBKDF2 hash imported, user linked, and local Jellyfin hash scrubbed immediately!
+        // 2. Real PBKDF2 hash imported and user linked; the local hash is kept (inert on the Keycloak provider) so Use local can give it back.
         var migrated = await provisioning.CreateKeycloakAccountForExistingUserAsync(
             papa.Id,
             new CreateMediaUserRequest { Username = "papa", Email = "papa@example.com", FirstName = "Papa", LastName = "User", KeepExistingPassword = true, AllowPasswordSync = true },
@@ -362,8 +362,7 @@ public sealed class MediaMigrationAndRolesTests : IDisposable
         Assert.True(migrated.Success, migrated.Message);
         Assert.True(sawHashImport);
         Assert.Equal(KeycloakAuthenticationProvider.ProviderId, _db[papa.Id].AuthenticationProviderId);
-        Assert.NotEqual(originalStoredHash, _db[papa.Id].Password);
-        Assert.StartsWith("$PBKDF2-SHA512$", _db[papa.Id].Password, StringComparison.Ordinal);
+        Assert.Equal(originalStoredHash, _db[papa.Id].Password);
 
         // 3. Direct media-role grant succeeds on protected account, while disallowed role is refused.
         var granted = await provisioning.UpdateMediaRolesAsync(antoine.Id, new[] { "jellyfin-user" }, Array.Empty<string>(), CancellationToken.None);

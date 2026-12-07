@@ -119,6 +119,12 @@ public sealed class LinkRecord
     /// <summary>Gets or sets the password reset provider the user had before linking.</summary>
     public string? PreviousPasswordResetProviderId { get; set; }
 
+    /// <summary>
+    /// Gets or sets a fingerprint of the random local password the plugin set on its last switch to
+    /// local sign-in, so that hash is never offered back as "the user's previous password".
+    /// </summary>
+    public string? RandomLocalPasswordFingerprint { get; set; }
+
     /// <summary>Creates a shallow copy whose list is independent.</summary>
     /// <returns>The copy.</returns>
     public LinkRecord Clone()

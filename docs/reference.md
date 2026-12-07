@@ -132,6 +132,7 @@ The payload is never trusted for a decision: it only triggers a fresh read from 
 - **Revert all** suspends inbound enforcement for the reverted users, so a later cycle cannot disable them again. Every revert replaces the stored local hash in the same write that switches the provider (so a pre-migration password never works again, even for the last enabled user, which cannot be disabled first), then rotates it through Jellyfin and re-reads the user before re-enabling it.
 - Users disabled by Jellyfin itself (too many failed logins) are shown as "Locked by Jellyfin" and are never re-enabled by the plugin.
 - ShareLinks guests (the `share-` prefix, read live from its configuration), hidden users and administrators are excluded from the native create and delete hooks.
+- **Use local** and **Unlink** on one user keep the Jellyfin password they had before linking when it is still stored (a real Jellyfin hash, not one the plugin generated, on a user that was on Jellyfin's default sign-in before the link); the provider switch is then one write. Otherwise, and always for *Revert all*, the random-password revert above runs.
 - Users created from the dashboard or by JIT sign-in start **disabled** in Jellyfin. They get a random local password, then the Keycloak providers, and are enabled only after that. Linking a user or switching its provider invalidates pending Jellyfin password-reset PINs.
 - Sign-in, health-probe and dry-run sessions are revoked in Keycloak immediately; a failed logout is logged with its context.
 

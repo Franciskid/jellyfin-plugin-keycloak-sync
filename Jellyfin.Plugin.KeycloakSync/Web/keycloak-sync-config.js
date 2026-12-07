@@ -900,7 +900,7 @@ export default function (view) {
         });
         host.innerHTML = '<div class="ks-well">'
             + '<h4>Existing Keycloak matches (' + escapeHtml(matches.length) + ')</h4>'
-            + '<p class="ks-small ks-muted" style="margin:0 0 .6rem;">These Jellyfin users already have an account with the same username in Keycloak. Linking switches them to their Keycloak password while keeping watch history and paired devices.</p>'
+            + '<p class="ks-small ks-muted" style="margin:0 0 .6rem;">These Jellyfin users already have an account with the same username in Keycloak. Linking switches them to their Keycloak password, in Jellyfin and in Seerr (Seerr signs in through Jellyfin), while keeping watch history and paired devices.</p>'
             + '<div class="ks-table-wrap"><table class="ks-table ks-small"><thead><tr>'
             + '<th></th><th>Jellyfin user</th><th>Keycloak account</th><th>Status</th><th class="ks-right">Action</th>'
             + '</tr></thead><tbody>' + rows + '</tbody></table></div>'
@@ -931,7 +931,8 @@ export default function (view) {
         });
 
         let body = '<p>Switch <strong>' + escapeHtml(selected.map(function (m) { return m.jellyfinUsername; }).join(', ')) + '</strong> to sign in with their <strong>Keycloak password</strong>?</p>'
-            + '<p class="ks-small ks-muted">Watch history, favorites, and paired devices stay intact. Their local Jellyfin password stops working (you can revert to local anytime).</p>';
+            + '<div class="ks-banner warn ks-small"><strong>Their password changes.</strong> From now on they sign in to Jellyfin <em>and to Seerr</em> (and any app that signs in through Jellyfin) with their <strong>Keycloak password</strong>. Their current Jellyfin password stops working until you click <strong>Use local</strong>, which gives it back.</div>'
+            + '<p class="ks-small ks-muted">Watch history, favorites, paired devices and Seerr requests stay intact.</p>';
         if (canAutoGrant) {
             body += '<label style="display:block;margin:.6rem 0;"><input type="checkbox" id="ksMatchGrantRole" checked /> Grant <code>' + escapeHtml(role) + '</code> in Keycloak automatically so they can sign in right away</label>';
         }
@@ -982,13 +983,15 @@ export default function (view) {
         const role = keycloakRoleName();
         let main = '';
         if (u.provider !== 'Keycloak') {
-            main = u.provider === 'Local' ? chip('Local', 'neutral') : chip(u.provider, 'warn');
+            main = u.provider === 'Local'
+                ? '<span title="Signs in to Jellyfin and Seerr with their own Jellyfin password.">' + chip('Local', 'neutral') + '</span>'
+                : chip(u.provider, 'warn');
         } else if (link && link.keycloakEnabled === false) {
             main = chip('Keycloak', 'ok') + ' ' + chip('Disabled in KC', 'warn');
         } else if (link && link.hasJellyfinRole === false) {
             main = chip('Keycloak', 'ok') + ' <span title="Sign-in will fail until you assign the ' + escapeHtml(role) + ' role in Keycloak.">' + chip('Needs ' + role, 'warn') + '</span>';
         } else if (link && link.hasJellyfinRole === true) {
-            main = '<span title="Ready to sign in with Keycloak password.">' + chip('Keycloak (ready)', 'ok') + '</span>';
+            main = '<span title="Signs in to Jellyfin and Seerr with their Keycloak password (Seerr signs in through Jellyfin). Their Jellyfin password is not used.">' + chip('Keycloak (ready)', 'ok') + '</span>';
         } else {
             main = chip('Keycloak', 'ok');
         }
@@ -1081,7 +1084,8 @@ export default function (view) {
         }
 
         if (u.isAdministrator) {
-            return '<span class="ks-muted ks-small" title="Administrators are managed manually in Seerr and never modified automatically.">Manual</span>';
+            const how = u.provider === 'Keycloak' ? 'their Keycloak password' : 'their Jellyfin password';
+            return '<span title="' + escapeHtml('The plugin never touches the Seerr account of an administrator: permissions, requests and settings stay exactly as they are in Seerr. Seerr signs in through Jellyfin, so this user signs in to Seerr with ' + how + ', like in Jellyfin.') + '">' + chip('Untouched', 'neutral') + '</span>';
         }
 
         if (u.link.seerrUserId) {
@@ -1096,10 +1100,10 @@ export default function (view) {
         }
 
         if (supportsMediaRoles()) {
-            return '<span class="ks-muted ks-small" title="No ' + escapeHtml(seerrRoleName()) + ' role in Keycloak. Click Grant to assign it and sync their Seerr account.">Off</span> <button type="button" class="ks-link-btn ks-small" data-act="grant-seerr-role" title="Assign ' + escapeHtml(seerrRoleName()) + ' in Keycloak and link/import their Seerr account (keeps existing Seerr requests).">Grant</button>';
+            return '<span title="' + escapeHtml('Not managed by the plugin: any existing Seerr account stays exactly as it is and keeps working (Seerr signs in through Jellyfin, with the same password). Grant ' + seerrRoleName() + ' to let the plugin manage Seerr access from Keycloak.') + '">' + chip('Untouched', 'neutral') + '</span> <button type="button" class="ks-link-btn ks-small" data-act="grant-seerr-role" title="Assign ' + escapeHtml(seerrRoleName()) + ' in Keycloak and link/import their Seerr account (keeps existing Seerr requests).">Grant</button>';
         }
 
-        return '<span class="ks-muted ks-small" title="Grant ' + escapeHtml(seerrRoleName()) + ' in Keycloak to enable Seerr sync.">Off</span>';
+        return '<span title="' + escapeHtml('Not managed by the plugin: any existing Seerr account stays exactly as it is and keeps working (Seerr signs in through Jellyfin, with the same password). Grant ' + seerrRoleName() + ' in Keycloak to let the plugin manage Seerr access.') + '">' + chip('Untouched', 'neutral') + '</span>';
     }
 
     function renderUsers() {
@@ -1125,7 +1129,7 @@ export default function (view) {
             } else {
                 actions.push('<button type="button" class="ks-link-btn" data-act="sync" title="Refresh status, roles, and Seerr state from Keycloak now.">Sync</button>');
                 if (u.provider === 'Keycloak') {
-                    actions.push('<button type="button" class="ks-link-btn" data-act="to-local" title="Switch sign-in back to a local Jellyfin password instead of Keycloak (keeps the link so you can switch back later).">Use local</button>');
+                    actions.push('<button type="button" class="ks-link-btn" data-act="to-local" title="' + escapeHtml(u.canRestoreLocalPassword ? 'Sign in to Jellyfin and Seerr with the Jellyfin password they had before linking again (keeps the link so you can switch back later).' : 'Switch sign-in back to a local Jellyfin password instead of Keycloak (keeps the link so you can switch back later).') + '">Use local</button>');
                 } else if (u.isAdministrator && u.canLinkToKeycloak === false) {
                     actions.push('<span class="ks-muted ks-small" title="' + escapeHtml(u.cannotLinkReason || '') + '">Local backup</span>');
                 } else {
@@ -1225,15 +1229,22 @@ export default function (view) {
             });
         } else if (act === 'to-local' || act === 'unlink') {
             const unlink = act === 'unlink';
+            const onKeycloak = user.provider === 'Keycloak';
+            const restore = onKeycloak && !!user.canRestoreLocalPassword;
+            const passwordText = !onKeycloak
+                ? 'Their sign-in does not change.'
+                : restore
+                    ? 'They sign in to Jellyfin and Seerr with <strong>the Jellyfin password they had before linking</strong> again, instead of their Keycloak password.'
+                    : 'Their Jellyfin password from before linking is not stored any more, so they get a new random local password: set one for them in Dashboard &gt; Users afterwards. It is also their Seerr password.';
             openModal(
                 unlink ? 'Unlink ' + user.username + '?' : 'Switch ' + user.username + ' to local sign-in?',
-                '<p class="ks-small">The user gets a new random local password; set a password for them in Dashboard &gt; Users afterwards.' + (unlink ? ' The Keycloak link is removed.' : ' The link is kept so you can switch back later.') + '</p>',
+                '<p class="ks-small">' + passwordText + (unlink ? ' The Keycloak link is removed.' : ' The link is kept so you can switch back later.') + '</p>',
                 unlink ? 'Unlink' : 'Switch to local',
                 function () {
                     busy(null, async function () {
                         await showResult(unlink
-                            ? await api('POST', 'KeycloakSync/Users/' + id + '/Unlink')
-                            : await api('POST', 'KeycloakSync/Users/' + id + '/Provider', { ToKeycloak: false }));
+                            ? await api('POST', 'KeycloakSync/Users/' + id + '/Unlink', { RestorePreviousPassword: restore })
+                            : await api('POST', 'KeycloakSync/Users/' + id + '/Provider', { ToKeycloak: false, RestorePreviousPassword: restore }));
                     });
                     return true;
                 },
@@ -1261,7 +1272,7 @@ export default function (view) {
             + '<button type="button" class="ks-link-btn" id="ksLinkSearchBtn">Search</button></div>'
             + '<div id="ksLinkResults" style="margin-top:.75rem;"></div>'
             + grantToggle
-            + '<p class="ks-small ks-muted" style="margin-top:.75rem;">Linking switches <strong>' + escapeHtml(user.username) + '</strong> from their local Jellyfin password to their Keycloak password. Watch history and paired devices stay intact.</p>'
+            + '<div class="ks-banner warn ks-small" style="margin-top:.75rem;"><strong>Their password changes.</strong> After linking, <strong>' + escapeHtml(user.username) + '</strong> signs in to Jellyfin <em>and to Seerr</em> (and any app that signs in through Jellyfin) with their <strong>Keycloak password</strong>. Their current Jellyfin password stops working until you click <strong>Use local</strong>, which gives it back. Watch history, paired devices and Seerr requests stay intact.</div>'
             + adminNote + createFallback,
             'Link account',
             async function () {
