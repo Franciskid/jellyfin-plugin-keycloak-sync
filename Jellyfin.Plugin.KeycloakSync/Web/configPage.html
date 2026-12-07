@@ -118,6 +118,9 @@
         #KeycloakSyncConfigPage .ks-modal-field { margin-bottom: .75rem; }
         #KeycloakSyncConfigPage .ks-modal-field label { display: block; font-size: .86em; margin-bottom: .25rem; opacity: .82; }
         #KeycloakSyncConfigPage .ks-text-input.ks-compact { padding: .3rem .45rem; font-size: .88em; }
+        #KeycloakSyncConfigPage .ks-autofill-grid { display: grid; grid-template-columns: 1fr 1fr auto; gap: .75rem; align-items: end; }
+        #KeycloakSyncConfigPage .ks-autofill-field label { display: block; font-size: .82em; font-weight: 600; margin-bottom: .25rem; opacity: .88; }
+        #KeycloakSyncConfigPage .ks-autofill-hint { font-size: .78em; opacity: .72; margin-top: .2rem; }
 
         #KeycloakSyncConfigPage .ks-toast { position: fixed; bottom: 1.5rem; right: 1.5rem; max-width: 28rem; padding: .75rem 1rem; border-radius: 4px; background: #2c2c2c; color: #fff; z-index: 1200; box-shadow: 0 6px 24px rgba(0,0,0,.45); border: 1px solid rgba(255,255,255,.12); }
         #KeycloakSyncConfigPage .ks-toast.error { background: #8f2d2d; border-color: rgba(255,150,150,.3); }
@@ -125,6 +128,7 @@
 
         @media (max-width: 44rem) {
             #KeycloakSyncConfigPage .ks-field-row { grid-template-columns: 1fr; }
+            #KeycloakSyncConfigPage .ks-autofill-grid { grid-template-columns: 1fr; }
             #KeycloakSyncConfigPage .ks-secret-row { grid-template-columns: 1fr; gap: .4rem; }
             #KeycloakSyncConfigPage .ks-indent { margin-left: .5rem; padding-left: .75rem; }
         }
@@ -173,8 +177,8 @@
                             <th>User</th>
                             <th>Sign-in <span class="ks-help" tabindex="0" title="Local = Jellyfin password. Keycloak (ready) = linked and ready to sign in with Keycloak. Needs role = linked, click Grant to assign the access role in Keycloak.">?</span></th>
                             <th>Keycloak account <span class="ks-help" tabindex="0" title="The linked Keycloak account. Click Grant to assign the Jellyfin role directly, or click the username to open the account in Keycloak.">?</span></th>
-                            <th>Keycloak sync <span class="ks-help" tabindex="0" title="Sync status controls whether disabling or removing the role in Keycloak automatically disables this Jellyfin account (admins default to off and can opt in while a local backup admin remains). Media-only accounts can also opt into password sync and delete.">?</span></th>
-                            <th id="ksSeerrColHead">Seerr <span class="ks-help" tabindex="0" title="Seerr access synced from the seerr-user role in Keycloak. Administrators are never modified automatically.">?</span></th>
+                            <th>Keycloak sync <span class="ks-help" tabindex="0" title="Sync status = disable or re-enable in Jellyfin when disabled or losing jellyfin-user in Keycloak. Sync password (JF to KC) = when a media-only user changes their password in Jellyfin, update their Keycloak password too (when off, password changes in Jellyfin are blocked). Delete in KC = deleting in Jellyfin also deletes their Keycloak account.">?</span></th>
+                            <th id="ksSeerrColHead">Seerr <span class="ks-help" tabindex="0" title="Seerr access synced from the seerr-user role in Keycloak. Existing Seerr accounts are matched automatically by Jellyfin user ID without losing requests. Administrators are managed manually.">?</span></th>
                             <th class="ks-right">Actions</th>
                         </tr>
                         </thead>

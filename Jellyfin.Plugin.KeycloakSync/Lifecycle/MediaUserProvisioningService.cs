@@ -664,6 +664,36 @@ public sealed class MediaUserProvisioningService
             summary.Add("revoked " + string.Join(", ", revokeList));
         }
 
+        if (!isAdmin
+            && _seerr.IsConfigured
+            && !string.IsNullOrWhiteSpace(config.SeerrUserRole)
+            && grantList.Contains(config.SeerrUserRole, StringComparer.Ordinal)
+            && verdict.User.Enabled
+            && hasJf
+            && hasSeerr)
+        {
+            try
+            {
+                var seerrUser = await _seerr.GrantAsync(jellyfinUserId, link.SeerrUserId, cancellationToken).ConfigureAwait(false);
+                if (seerrUser is not null)
+                {
+                    await _links.UpdateAsync(
+                        jellyfinUserId,
+                        l =>
+                        {
+                            l.SeerrUserId = seerrUser.Id;
+                            l.SeerrRevokedByPlugin = false;
+                        },
+                        cancellationToken).ConfigureAwait(false);
+                    summary.Add("synced Seerr access");
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                summary.Add("Seerr sync pending (" + ex.Message + ")");
+            }
+        }
+
         var message = $"Updated Keycloak roles for '{jfUser.Username}': {string.Join("; ", summary)}.";
         _audit.Write("user.media_roles", message, "info", jfUser.Id, jfUser.Username, link.KeycloakSub);
         return MutationResult.Ok(message);

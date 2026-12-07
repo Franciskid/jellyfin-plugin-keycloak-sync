@@ -1012,19 +1012,19 @@ export default function (view) {
         const syncTip = u.isAdministrator
             ? (adminBlocked
                 ? (u.cannotLinkReason || 'At least one other enabled local admin is required before opting this admin into status sync.')
-                : 'Disable or re-enable this administrator automatically when disabled or losing access in Keycloak (requires another local backup admin; admins are never deleted).')
-            : 'Disable or re-enable this Jellyfin account automatically when disabled or losing access in Keycloak.';
+                : 'When checked: disabling this account or removing jellyfin-user in Keycloak automatically disables this Jellyfin admin (and re-enables it if restored), as long as another local backup admin remains. Administrators are never deleted automatically.')
+            : 'When checked: disabling this account or removing jellyfin-user in Keycloak automatically disables this Jellyfin account (and re-enables it if restored). When unchecked: Keycloak status changes do not disable this Jellyfin account.';
         const syncOpt = '<label title="' + escapeHtml(syncTip) + '"' + (adminBlocked ? ' style="opacity:.5;cursor:not-allowed;"' : '') + '>'
             + '<input type="checkbox" class="ks-flag" data-flag="SyncStatusFromKeycloak"' + (syncOn ? ' checked' : '') + (adminBlocked ? ' disabled' : '') + ' /> Sync status</label>';
 
         if (u.eligibility === 'Media-only' && !u.isAdministrator) {
             const pwOn = !!link.allowPasswordSyncToKeycloak;
             const delOn = !!link.allowKeycloakDelete;
-            return '<span title="Dedicated media-only Keycloak account.">' + chip('Media-only', 'ok') + '</span>'
+            return '<span title="Dedicated media-only Keycloak account (no access to other homelab apps).">' + chip('Media-only', 'ok') + '</span>'
                 + '<div class="ks-inline-opts">'
                 + syncOpt
-                + '<label title="Push Jellyfin password changes to Keycloak."><input type="checkbox" class="ks-flag" data-flag="AllowPasswordSyncToKeycloak"' + (pwOn ? ' checked' : '') + ' /> Sync password</label>'
-                + '<label title="Also delete in Keycloak if deleted in Jellyfin."><input type="checkbox" class="ks-flag" data-flag="AllowKeycloakDelete"' + (delOn ? ' checked' : '') + ' /> Delete in KC</label>'
+                + '<label title="When checked: if this user changes their password inside Jellyfin, Jellyfin updates their Keycloak password too. When unchecked: password changes inside Jellyfin are blocked (they must change their password in Keycloak)."><input type="checkbox" class="ks-flag" data-flag="AllowPasswordSyncToKeycloak"' + (pwOn ? ' checked' : '') + ' /> Sync password (JF → KC)</label>'
+                + '<label title="When checked: deleting this user in Jellyfin also deletes their Keycloak account. When unchecked: deleting in Jellyfin leaves their Keycloak account intact."><input type="checkbox" class="ks-flag" data-flag="AllowKeycloakDelete"' + (delOn ? ' checked' : '') + ' /> Delete in KC</label>'
                 + '</div>';
         }
 
@@ -1047,22 +1047,25 @@ export default function (view) {
         }
 
         if (u.isAdministrator) {
-            return '<span class="ks-muted ks-small" title="Administrators are never modified automatically in Seerr.">Manual</span>';
+            return '<span class="ks-muted ks-small" title="Administrators are managed manually in Seerr and never modified automatically.">Manual</span>';
         }
 
         if (u.link.seerrUserId) {
-            return chip('#' + u.link.seerrUserId, u.link.seerrRevokedByPlugin ? 'warn' : 'ok');
+            const idInfo = 'Seerr user ID ' + u.link.seerrUserId;
+            return u.link.seerrRevokedByPlugin
+                ? '<span title="Seerr permissions were revoked (set to 0) because the ' + escapeHtml(seerrRoleName()) + ' role or Jellyfin access was removed (' + escapeHtml(idInfo) + ').">' + chip('Revoked', 'warn') + '</span>'
+                : '<span title="Active in Seerr (' + escapeHtml(idInfo) + '). Existing Seerr requests and permissions are kept.">' + chip('Active', 'ok') + '</span>';
         }
 
         if (u.link.hasSeerrRole) {
-            return chip('Pending', 'warn');
+            return '<span title="Has the ' + escapeHtml(seerrRoleName()) + ' role in Keycloak; will be linked or imported into Seerr on the next sync.">' + chip('Pending', 'warn') + '</span>';
         }
 
         if (supportsMediaRoles()) {
-            return '<span class="ks-muted ks-small">Off</span> <button type="button" class="ks-link-btn ks-small" data-act="grant-seerr-role" title="Assign ' + escapeHtml(seerrRoleName()) + ' in Keycloak.">Grant</button>';
+            return '<span class="ks-muted ks-small" title="No ' + escapeHtml(seerrRoleName()) + ' role in Keycloak. Click Grant to assign it and sync their Seerr account.">Off</span> <button type="button" class="ks-link-btn ks-small" data-act="grant-seerr-role" title="Assign ' + escapeHtml(seerrRoleName()) + ' in Keycloak and link/import their Seerr account (keeps existing Seerr requests).">Grant</button>';
         }
 
-        return '<span class="ks-muted ks-small" title="Grant ' + escapeHtml(seerrRoleName()) + ' in Keycloak to enable Seerr.">Off</span>';
+        return '<span class="ks-muted ks-small" title="Grant ' + escapeHtml(seerrRoleName()) + ' in Keycloak to enable Seerr sync.">Off</span>';
     }
 
     function renderUsers() {
@@ -1086,16 +1089,16 @@ export default function (view) {
                     }
                 }
             } else {
-                actions.push('<button type="button" class="ks-link-btn" data-act="sync" title="Refresh roles and status from Keycloak now.">Sync</button>');
+                actions.push('<button type="button" class="ks-link-btn" data-act="sync" title="Refresh status, roles, and Seerr state from Keycloak now.">Sync</button>');
                 if (u.provider === 'Keycloak') {
-                    actions.push('<button type="button" class="ks-link-btn" data-act="to-local" title="Switch back to a local Jellyfin password while keeping the link.">Use local</button>');
+                    actions.push('<button type="button" class="ks-link-btn" data-act="to-local" title="Switch sign-in back to a local Jellyfin password instead of Keycloak (keeps the link so you can switch back later).">Use local</button>');
                 } else if (u.isAdministrator && u.canLinkToKeycloak === false) {
                     actions.push('<span class="ks-muted ks-small" title="' + escapeHtml(u.cannotLinkReason || '') + '">Local backup</span>');
                 } else {
                     actions.push('<button type="button" class="ks-link-btn" data-act="to-keycloak" title="Switch sign-in back to Keycloak.">Use Keycloak</button>');
                 }
 
-                actions.push('<button type="button" class="ks-link-btn danger" data-act="unlink" title="Remove the link and switch back to a local Jellyfin password.">Unlink</button>');
+                actions.push('<button type="button" class="ks-link-btn danger" data-act="unlink" title="Remove the Keycloak link completely and switch back to a local Jellyfin password.">Unlink</button>');
             }
 
             return '<tr data-id="' + escapeHtml(u.jellyfinUserId) + '">'
@@ -1276,10 +1279,11 @@ export default function (view) {
                 ? '<p class="ks-small ks-muted" style="margin:0 0 .5rem;">This user has no migratable local password in Jellyfin; set an initial password below.</p>'
                 : ''))
             + '<div class="ks-modal-field' + (canKeepPw ? ' ks-hide' : '') + '" id="ksEkPwWrap"><label for="ksEkPassword">Initial password</label><div class="ks-actions"><input type="text" class="ks-text-input" id="ksEkPassword" style="flex:1;" autocomplete="off" /><button type="button" class="ks-link-btn" id="ksEkGen">Generate</button></div></div>';
+        const seerrOn = !!(state.config && state.config.EnableSeerrSync);
         const nonAdminToggles = user.isAdministrator
             ? '<p class="ks-small ks-muted">Administrator accounts stay sign-in only (password sync and Keycloak delete remain blocked).</p>'
-            : '<label style="display:block;margin-bottom:.3rem;"><input type="checkbox" id="ksEkSeerr" /> Grant Seerr access</label>'
-                + '<label style="display:block;"><input type="checkbox" id="ksEkPwSync" checked /> Allow password changes from Jellyfin to update Keycloak</label>';
+            : '<label style="display:block;margin-bottom:.3rem;"><input type="checkbox" id="ksEkSeerr"' + (seerrOn ? ' checked' : '') + ' /> Grant Seerr access <span class="ks-small ks-muted">(reconciles with existing Seerr account by Jellyfin ID, keeping requests and permissions)</span></label>'
+                + '<label style="display:block;"><input type="checkbox" id="ksEkPwSync" checked /> Sync Jellyfin password changes to Keycloak <span class="ks-small ks-muted">(if unchecked, password changes in Jellyfin are blocked)</span></label>';
         openModal(
             'Create Keycloak account for ' + user.username,
             '<p class="ks-small ks-muted" style="margin-top:0;">Creates a new media-only Keycloak user (with <code>' + escapeHtml(role) + '</code> already granted) and links it to <strong>' + escapeHtml(user.username) + '</strong>. Watch history and paired devices stay intact.</p>'
@@ -1339,7 +1343,9 @@ export default function (view) {
         }
 
         const hashImport = supportsPasswordHashImport();
+        const seerrOn = !!(state.config && state.config.EnableSeerrSync);
         const role = keycloakRoleName();
+        const sampleUser = emailLocalPart(candidates[0].username);
         const rowsHtml = candidates.map(function (u) {
             const canKeep = !!(u.hasMigratablePassword && hashImport);
             const pwCell = canKeep
@@ -1359,16 +1365,26 @@ export default function (view) {
         openModal(
             'Migrate Jellyfin users to Keycloak',
             '<p class="ks-small ks-muted" style="margin-top:0;">Creates a media-only Keycloak account (with <code>' + escapeHtml(role) + '</code> granted) for each selected user and links them immediately. Users marked <strong>Keep existing</strong> keep their current Jellyfin password; watch history and paired devices stay intact.</p>'
-            + '<div class="ks-well" style="padding:.65rem .8rem;margin-bottom:.85rem;">'
-            + '<div class="ks-actions" style="gap:.5rem .75rem;">'
-            + '<span class="ks-small">Fill empty emails &amp; last names:</span>'
-            + '<input type="text" class="ks-text-input ks-compact" id="ksBmDomain" placeholder="media.local" style="max-width:12rem;" />'
-            + '<input type="text" class="ks-text-input ks-compact" id="ksBmDefaultLast" value="Media" placeholder="Default last name" style="max-width:9rem;" />'
-            + '<button type="button" class="ks-link-btn" id="ksBmAutoFill">Fill empty rows</button>'
+            + '<div class="ks-well" style="padding:.75rem .9rem;margin-bottom:.85rem;">'
+            + '<div class="ks-autofill-grid">'
+            + '<div class="ks-autofill-field">'
+            + '<label for="ksBmDomain">Email domain (fills empty emails)</label>'
+            + '<input type="text" class="ks-text-input ks-compact" id="ksBmDomain" placeholder="media.local" autocomplete="off" />'
+            + '<div class="ks-autofill-hint" id="ksBmEmailPreview">Fills empty Email cells as <code>' + escapeHtml(sampleUser) + '@&lt;domain&gt;</code></div>'
             + '</div>'
-            + '<div class="ks-inline-opts" style="margin-top:.55rem;">'
-            + '<label><input type="checkbox" id="ksBmSeerr" /> Grant Seerr access</label>'
-            + '<label><input type="checkbox" id="ksBmPwSync" checked /> Allow password sync from Jellyfin</label>'
+            + '<div class="ks-autofill-field">'
+            + '<label for="ksBmDefaultLast">Default last name (fills empty last names)</label>'
+            + '<input type="text" class="ks-text-input ks-compact" id="ksBmDefaultLast" value="Media" placeholder="Media" autocomplete="off" />'
+            + '<div class="ks-autofill-hint">Keycloak 26 requires email, first name, and last name for sign-in.</div>'
+            + '</div>'
+            + '<div class="ks-actions" style="padding-bottom:1.15rem;">'
+            + '<button is="emby-button" type="button" class="raised" id="ksBmAutoFill"><span>Fill empty rows</span></button>'
+            + '<button type="button" class="ks-link-btn" id="ksBmUndoFill" disabled title="Revert the emails and last names filled by the helper.">Undo fill</button>'
+            + '</div>'
+            + '</div>'
+            + '<div class="ks-inline-opts" style="margin-top:.65rem;padding-top:.55rem;border-top:1px solid rgba(127,127,127,.16);">'
+            + '<label title="Grants the ' + escapeHtml(seerrRoleName()) + ' role in Keycloak and links/imports each user in Seerr. Existing Seerr accounts are matched by Jellyfin ID so their requests and permissions stay intact."><input type="checkbox" id="ksBmSeerr"' + (seerrOn ? ' checked' : '') + ' /> Grant Seerr access (keeps existing Seerr accounts)</label>'
+            + '<label title="When checked: if a user changes their password inside Jellyfin later, Keycloak is updated too. When unchecked: Jellyfin blocks local password changes."><input type="checkbox" id="ksBmPwSync" checked /> Sync Jellyfin password changes to Keycloak</label>'
             + '<button type="button" class="ks-link-btn" id="ksBmAll">Select all</button>'
             + '<button type="button" class="ks-link-btn" id="ksBmNone">Select none</button>'
             + '</div></div>'
@@ -1444,21 +1460,63 @@ export default function (view) {
             false,
             true);
 
+        const fillHistory = [];
+        function updateEmailPreview() {
+            const raw = ($('#ksBmDomain').value || '').trim().replace(/^@+/, '');
+            const preview = $('#ksBmEmailPreview');
+            if (preview) {
+                preview.innerHTML = raw
+                    ? 'Will fill empty Email cells as <code>' + escapeHtml(sampleUser + '@' + raw) + '</code>, etc.'
+                    : 'Fills empty Email cells as <code>' + escapeHtml(sampleUser) + '@&lt;domain&gt;</code>';
+            }
+        }
+
+        $('#ksBmDomain').addEventListener('input', updateEmailPreview);
+
         $('#ksBmAutoFill').addEventListener('click', function () {
             const domain = ($('#ksBmDomain').value || '').trim().replace(/^@+/, '');
             const defaultLast = ($('#ksBmDefaultLast').value || '').trim();
+            if (!domain && !defaultLast) {
+                toast('Enter an email domain and/or default last name first.', true);
+                return;
+            }
+
+            const changes = [];
             $('#ksBmRows').querySelectorAll('tr').forEach(function (tr) {
                 const kcUser = tr.querySelector('.ks-bm-user').value.trim();
                 const emailEl = tr.querySelector('.ks-bm-email');
                 const lastEl = tr.querySelector('.ks-bm-last');
                 if (domain && !emailEl.value.trim()) {
+                    changes.push({ el: emailEl, prev: emailEl.value });
                     emailEl.value = emailLocalPart(kcUser) + '@' + domain;
                 }
 
                 if (defaultLast && !lastEl.value.trim()) {
+                    changes.push({ el: lastEl, prev: lastEl.value });
                     lastEl.value = defaultLast;
                 }
             });
+
+            if (changes.length > 0) {
+                fillHistory.push(changes);
+                $('#ksBmUndoFill').disabled = false;
+                toast('Filled ' + changes.length + ' empty field(s). Click Undo fill to revert.');
+            } else {
+                toast('No empty email or last-name fields to fill.');
+            }
+        });
+
+        $('#ksBmUndoFill').addEventListener('click', function () {
+            const last = fillHistory.pop();
+            if (!last) {
+                return;
+            }
+
+            last.forEach(function (entry) {
+                entry.el.value = entry.prev;
+            });
+            $('#ksBmUndoFill').disabled = fillHistory.length === 0;
+            toast('Reverted ' + last.length + ' filled field(s).');
         });
 
         $('#ksBmAll').addEventListener('click', function () {
@@ -1480,6 +1538,7 @@ export default function (view) {
     $('#ksBulkMigrate').addEventListener('click', openBulkMigrateModal);
 
     $('#ksCreateMedia').addEventListener('click', function () {
+        const seerrOn = !!(state.config && state.config.EnableSeerrSync);
         openModal(
             'Create new user (Keycloak + Jellyfin)',
             '<p class="ks-small ks-muted" style="margin-top:0;">Creates a brand-new media-only account in both Keycloak and Jellyfin and links them immediately.</p>'
@@ -1488,8 +1547,8 @@ export default function (view) {
             + '<div class="ks-field-row"><div class="ks-modal-field"><label for="ksCmFirst">First name</label><input type="text" class="ks-text-input" id="ksCmFirst" /></div><div class="ks-modal-field"><label for="ksCmLast">Last name</label><input type="text" class="ks-text-input" id="ksCmLast" /></div></div>'
             + '<p class="ks-small ks-muted" style="margin:-.35rem 0 .75rem;">Keycloak 26 requires email, first name, and last name by default for password sign-in.</p>'
             + '<div class="ks-modal-field"><label for="ksCmPassword">Initial password</label><div class="ks-actions"><input type="text" class="ks-text-input" id="ksCmPassword" style="flex:1;" autocomplete="off" /><button type="button" class="ks-link-btn" id="ksCmGen">Generate</button></div></div>'
-            + '<label style="display:block;margin-bottom:.3rem;"><input type="checkbox" id="ksCmSeerr" /> Grant Seerr access</label>'
-            + '<label style="display:block;"><input type="checkbox" id="ksCmPwSync" checked /> Allow password changes from Jellyfin to update Keycloak</label>',
+            + '<label style="display:block;margin-bottom:.3rem;"><input type="checkbox" id="ksCmSeerr"' + (seerrOn ? ' checked' : '') + ' /> Grant Seerr access</label>'
+            + '<label style="display:block;"><input type="checkbox" id="ksCmPwSync" checked /> Sync Jellyfin password changes to Keycloak</label>',
             'Create user',
             async function () {
                 const body = {

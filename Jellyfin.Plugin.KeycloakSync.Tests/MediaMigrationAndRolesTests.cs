@@ -299,16 +299,50 @@ public sealed class MediaMigrationAndRolesTests : IDisposable
                     return JsonResponse(new JsonObject { ["error"] = "Requested roles are not in the media allowlist", ["disallowedRoles"] = new JsonArray("admin") }, HttpStatusCode.Forbidden);
                 }
 
-                return JsonResponse(UserFixture("sub-antoine", "antoine", eligible: false, roles: new[] { "jellyfin-user" }, refusalReasons: new[] { "NOT_IN_MANAGED_GROUP" }));
+                var roles = grants.Contains("seerr-user") ? new[] { "jellyfin-user", "seerr-user" } : new[] { "jellyfin-user" };
+                return JsonResponse(UserFixture("sub-antoine", "antoine", eligible: false, roles: roles, refusalReasons: new[] { "NOT_IN_MANAGED_GROUP" }));
+            }
+
+            if (req.Method == HttpMethod.Get && path.EndsWith("/api/v1/user", StringComparison.Ordinal))
+            {
+                return JsonResponse(new JsonObject
+                {
+                    ["results"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["id"] = 14,
+                            ["permissions"] = 64,
+                            ["jellyfinUserId"] = antoine.Id.ToString("N"),
+                            ["jellyfinUsername"] = "antoine"
+                        }
+                    }
+                });
             }
 
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
+        _pluginFixture.Configure(c =>
+        {
+            c.KeycloakPublicUrl = "https://auth.example.com";
+            c.Realm = "media";
+            c.AuthClientId = "jellyfin-auth";
+            c.BridgeClientId = "jellyfin-bridge";
+            c.ManagedGroupName = "jellyfin-managed";
+            c.JellyfinUserRole = "jellyfin-user";
+            c.SeerrUserRole = "seerr-user";
+            c.OutboundMode = OutboundMutationMode.GuardSpi;
+            c.ShadowMode = true;
+            c.EnableInboundSync = true;
+            c.EnableSeerrSync = true;
+            c.SeerrUrl = "http://seerr:5055";
+        });
+
         var (router, _) = BuildGuardRouter(handler);
         var evaluator = new MutationGuardEvaluator(router, _time, NullLogger<MutationGuardEvaluator>.Instance);
         var mutations = BuildMutations();
-        var secrets = new SecretStore(_paths, NullLogger<SecretStore>.Instance, _ => null);
+        var secrets = new SecretStore(_paths, NullLogger<SecretStore>.Instance, name => name == SecretStore.EnvironmentVariableFor(SecretKind.SeerrApiKey) ? "seerr-key" : null);
         var seerr = new SeerrSyncClient(new SingleClientFactory(handler), secrets, NullLogger<SeerrSyncClient>.Instance);
         var provisioning = new MediaUserProvisioningService(_users.Object, router, evaluator, mutations, _links, seerr, new SyncSuppressionRegistry(_time), _audit, _paths, NullLogger<MediaUserProvisioningService>.Instance);
 
@@ -336,6 +370,13 @@ public sealed class MediaMigrationAndRolesTests : IDisposable
         Assert.True(granted.Success, granted.Message);
         Assert.True(_links.GetByJellyfinUserId(antoine.Id)!.HasJellyfinRole);
         Assert.False(_links.GetByJellyfinUserId(antoine.Id)!.MediaOnly);
+
+        // 4. Granting seerr-user immediately reconciles with existing Seerr account by Jellyfin ID (even in ShadowMode).
+        var grantedSeerr = await provisioning.UpdateMediaRolesAsync(antoine.Id, new[] { "seerr-user" }, Array.Empty<string>(), CancellationToken.None);
+        Assert.True(grantedSeerr.Success, grantedSeerr.Message);
+        Assert.True(_links.GetByJellyfinUserId(antoine.Id)!.HasSeerrRole);
+        Assert.Equal(14, _links.GetByJellyfinUserId(antoine.Id)!.SeerrUserId);
+        Assert.False(_links.GetByJellyfinUserId(antoine.Id)!.SeerrRevokedByPlugin);
 
         var refusedRole = await provisioning.UpdateMediaRolesAsync(antoine.Id, new[] { "admin" }, Array.Empty<string>(), CancellationToken.None);
         Assert.False(refusedRole.Success);
