@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Data;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.KeycloakSync.Keycloak;
 using Jellyfin.Plugin.KeycloakSync.Models;
 using Jellyfin.Plugin.KeycloakSync.Security;
@@ -198,11 +200,20 @@ public sealed class MediaUserProvisioningService
                 throw new InvalidOperationException(link.Message);
             }
 
-            if (request.AllowPasswordSync)
-            {
-                // The account was just created by the media-only path, so it is eligible by construction.
-                await _links.ReviseAsync(user.Id, l => l.AllowPasswordSyncToKeycloak = true, cancellationToken).ConfigureAwait(false);
-            }
+            await _links.ReviseAsync(
+                user.Id,
+                l =>
+                {
+                    l.HasJellyfinRole = true;
+                    l.HasSeerrRole = request.GrantSeerr;
+                    l.MediaOnly = true;
+                    if (request.AllowPasswordSync)
+                    {
+                        // The account was just created by the media-only path, so it is eligible by construction.
+                        l.AllowPasswordSyncToKeycloak = true;
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
 
             var activated = await _mutations.ActivateNewUserAsync(user.Id, cancellationToken).ConfigureAwait(false);
             if (!activated.Success)
@@ -241,6 +252,153 @@ public sealed class MediaUserProvisioningService
         result.JellyfinUserId = jellyfinUserId;
         result.Message = $"Created media user '{username}'.";
         _audit.Write("provision.created", string.Join(" ", result.Steps), "info", jellyfinUserId, username, sub);
+        return result;
+    }
+
+    /// <summary>
+    /// Creates a new media-only Keycloak user for an EXISTING unlinked Jellyfin user and links them,
+    /// keeping the Jellyfin profile, watch history, favorites and paired devices intact.
+    /// </summary>
+    /// <param name="jellyfinUserId">The existing Jellyfin user id.</param>
+    /// <param name="request">Keycloak account details (Username defaults to the Jellyfin username when blank).</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The outcome.</returns>
+    public async Task<ProvisionResult> CreateKeycloakAccountForExistingUserAsync(Guid jellyfinUserId, CreateMediaUserRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var config = Plugin.Config;
+        var result = new ProvisionResult();
+
+        var jfUser = _userManager.GetUserById(jellyfinUserId);
+        if (jfUser is null)
+        {
+            result.Message = "Jellyfin user not found.";
+            return result;
+        }
+
+        if (_links.GetByJellyfinUserId(jellyfinUserId) is not null)
+        {
+            result.Message = $"'{jfUser.Username}' is already linked to a Keycloak account.";
+            return result;
+        }
+
+        var isAdmin = jfUser.HasPermission(PermissionKind.IsAdministrator);
+        if (isAdmin && !_mutations.AnotherEnabledLocalAdminRemains(jellyfinUserId))
+        {
+            result.Message = "At least one enabled administrator must stay on local sign-in (break-glass). Create or enable another local administrator first.";
+            return result;
+        }
+
+        var kcUsername = string.IsNullOrWhiteSpace(request.Username) ? jfUser.Username.Trim() : request.Username.Trim();
+        if (kcUsername.Length == 0 || string.IsNullOrEmpty(request.Password))
+        {
+            result.Message = "Keycloak username and initial password are required.";
+            return result;
+        }
+
+        var mutator = await _router.GetMutatorAsync(cancellationToken).ConfigureAwait(false);
+        if (mutator.Client is null)
+        {
+            result.Message = "Creating Keycloak users is not available: " + mutator.Reason;
+            return result;
+        }
+
+        var reader = await _router.GetReaderAsync(cancellationToken).ConfigureAwait(false);
+        var existing = await reader.SearchUsersAsync(kcUsername, true, 2, cancellationToken).ConfigureAwait(false);
+        if (existing.Any(u => string.Equals(u.Username, kcUsername, StringComparison.OrdinalIgnoreCase)))
+        {
+            result.Message = $"A Keycloak user named '{kcUsername}' already exists. Use Link instead.";
+            return result;
+        }
+
+        var roles = new List<string> { config.JellyfinUserRole };
+        if (!isAdmin && request.GrantSeerr)
+        {
+            roles.Add(config.SeerrUserRole);
+        }
+
+        string sub;
+        try
+        {
+            var created = await mutator.Client.CreateMediaUserAsync(
+                new CreateKeycloakUserRequest
+                {
+                    Username = kcUsername,
+                    Email = request.Email,
+                    FirstName = request.FirstName,
+                    LastName = request.LastName,
+                    Password = request.Password,
+                    RealmRoles = roles,
+                    StagedEligibilityAudit = _guard.EvaluateStagedAsync
+                },
+                cancellationToken).ConfigureAwait(false);
+            sub = created.Sub;
+            _suppression.SuppressKeycloakUser(sub);
+            result.KeycloakSub = sub;
+            result.Steps.Add($"Keycloak user '{kcUsername}' created ({mutator.Client.Mode}) in {config.ManagedGroupName} with {string.Join(", ", roles)} (password: {created.PasswordSetup}).");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            result.Message = "Keycloak refused to create the user: " + ex.Message;
+            _audit.Write("provision.existing_failed", result.Message, "warning", jellyfinUserId, jfUser.Username);
+            return result;
+        }
+
+        try
+        {
+            var keycloakUser = new KeycloakUser { Id = sub, Username = kcUsername, Email = request.Email, Enabled = true };
+            var link = await _mutations.LinkAsync(jellyfinUserId, keycloakUser, createdByPlugin: true, initialPasswordDeadlineUtc: null, cancellationToken).ConfigureAwait(false);
+            if (!link.Success)
+            {
+                throw new InvalidOperationException(link.Message);
+            }
+
+            await _links.ReviseAsync(
+                jellyfinUserId,
+                l =>
+                {
+                    l.HasJellyfinRole = true;
+                    l.HasSeerrRole = !isAdmin && request.GrantSeerr;
+                    l.MediaOnly = !isAdmin;
+                    if (!isAdmin && request.AllowPasswordSync)
+                    {
+                        l.AllowPasswordSyncToKeycloak = true;
+                    }
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            result.Steps.Add($"Linked existing Jellyfin user '{jfUser.Username}'; sign-in now uses the new Keycloak password (watch history and devices kept).");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            result.Message = "Linking the existing Jellyfin user failed: " + ex.Message + ". The new Keycloak user was rolled back (your Jellyfin user was not changed).";
+            // Roll back ONLY the newly created Keycloak user — never delete the existing Jellyfin user!
+            await RollbackAsync(mutator.Client, sub, jellyfinUserId: null, kcUsername).ConfigureAwait(false);
+            _audit.Write("provision.existing_failed", result.Message, "warning", jellyfinUserId, jfUser.Username, sub);
+            return result;
+        }
+
+        if (!isAdmin && request.GrantSeerr && _seerr.IsConfigured)
+        {
+            try
+            {
+                var seerrUser = await _seerr.GrantAsync(jellyfinUserId, null, cancellationToken).ConfigureAwait(false);
+                if (seerrUser is not null)
+                {
+                    await _links.UpdateAsync(jellyfinUserId, l => l.SeerrUserId = seerrUser.Id, cancellationToken).ConfigureAwait(false);
+                    result.Steps.Add($"Imported into Seerr (user {seerrUser.Id}).");
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                result.Steps.Add("Seerr import failed (sync will retry): " + ex.Message);
+            }
+        }
+
+        result.Success = true;
+        result.JellyfinUserId = jellyfinUserId;
+        result.Message = $"Created Keycloak account '{kcUsername}' and linked '{jfUser.Username}'.";
+        _audit.Write("provision.existing_created", string.Join(" ", result.Steps), "info", jellyfinUserId, jfUser.Username, sub);
         return result;
     }
 

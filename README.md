@@ -49,14 +49,14 @@ To build from source instead, run `./build.sh` (uses Docker with the .NET 10 SDK
 
 ## Setting it up
 
-The settings page has three tabs: **Setup**, **Diagnostics**, and **Users & Sync**.
+The settings page has two tabs: **Users** (your everyday workspace) and **Settings** (connection, secrets, and collapsed advanced/troubleshooting sections).
 
-1. Open **Setup**, enter your Keycloak URL and realm, and click **Save & test discovery**. Add an internal URL if Jellyfin talks to Keycloak over a private Docker network while keeping your public issuer.
-2. Download the generated **Partial Import** JSON (or copy the `kcadm.sh` script) and import it in Keycloak under **Realm settings → Action → Partial import**. That creates `jellyfin-auth`, `jellyfin-bridge` (read-only `realm-management` roles only), the `jellyfin-user` and `seerr-user` roles, and the `/jellyfin-managed` group.
-3. Paste both client secrets into the **Secrets** section. Secrets are stored in `<jellyfin-data>/keycloak-sync/secrets.json` (mode `0600`) or supplied via `JELLYFIN_KEYCLOAK_*` environment variables, never in Jellyfin's plugin XML.
-4. Turn on **Save admin events** in Keycloak under **Realm settings → Events → Admin events settings** for 30-second revocation sync.
-5. Open **Diagnostics** and run the **Health check**. It tests OIDC discovery, JWKS, real read endpoints, roles, the managed group, brute-force settings, required actions, Seerr (`localLogin` / `newPlexLogin` warnings), and coexisting plugins such as ShareLinks. Use the **Dry-run simulator** to test any account without changing anything.
-6. Open **Users & Sync**. Use **Find matching accounts** to match existing Jellyfin and Keycloak users with the same name and choose which ones to link (switching them from their local Jellyfin password to their Keycloak password while keeping watch history and paired devices), or leave them unlinked to keep separate passwords. On Keycloak 26 realms with the default user profile enabled, fill in email, first name, and last name when creating a media user so password sign-in works right away. The plugin starts in **Preview mode (Shadow mode)**: manual linking and Keycloak sign-in work right away, while automatic Keycloak → Jellyfin/Seerr sync only previews what it would do until you click **Approve & switch to enforce**.
+1. Open **Settings**, enter your Keycloak URL and realm, and click **Save & test connection**.
+2. Expand **Download setup files** to get the generated **Partial Import** JSON (or `kcadm.sh` script) and import it in Keycloak under **Realm settings → Action → Partial import**. That creates `jellyfin-auth`, `jellyfin-bridge` (read-only `realm-management` roles only), the `jellyfin-user` and `seerr-user` roles, and the `/jellyfin-managed` group.
+3. Paste both client secrets into step 2 (**Client secrets**). Secrets are stored in `<jellyfin-data>/keycloak-sync/secrets.json` (mode `0600`) or supplied via `JELLYFIN_KEYCLOAK_*` environment variables, never in Jellyfin's plugin XML.
+4. Turn on **Save admin events** in Keycloak under **Realm settings → Events → Admin events settings** for 30-second revocation sync (or enable Guard SPI webhooks for instant sync).
+5. Open **Users**. Use **Find matches** or **Link** for people who already have a Keycloak account, or click **Create in Keycloak** on any existing Jellyfin user to create a new media-only Keycloak account for them (with `jellyfin-user` assigned automatically) while keeping their watch history and paired devices. Automatic sync starts in **Preview only** mode so you can review planned disables before clicking **Enable automatic sync** (sign-in and linking work right away).
+6. If you ever need to debug a connection or sign-in rule, expand **Troubleshooting & recovery tools** at the bottom of **Settings** for the Health check, per-user Dry-run simulator, and End-to-end self-test.
 
 To turn on password sync, account creation, and account deletion on a shared realm (such as `homelab`), drop the optional [keycloak-media-bridge.jar](keycloak-spi/README.md) into Keycloak's `providers/` folder and set `OutboundMode` to **Guard SPI**. The plugin detects `/realms/<realm>/media-bridge/health` automatically and enables signed webhooks.
 

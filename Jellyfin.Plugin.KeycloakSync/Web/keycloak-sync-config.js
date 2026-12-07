@@ -1,19 +1,20 @@
-/* Keycloak Sync dashboard page. Loaded by configPage.html through data-controller. */
+/* Keycloak Sync dashboard controller. Loaded by configPage.html via data-controller. */
 
 const PLUGIN_ID = '969647d3-d729-49cb-910a-2d2918bf6238';
 const OUTBOUND_MODES = ['Disabled', 'GuardSpi', 'DedicatedRealm', 'FineGrainedV2', 'ManageUsersInterlockOnly'];
 const HEALTH_STATUS = ['Pass', 'Warn', 'Fail', 'Skip', 'Info'];
 const ACTION_KINDS = ['Disable', 'Enable', 'ScheduleDelete', 'Delete', 'SeerrGrant', 'SeerrRevoke', 'SeerrDelete'];
 
+const SECRET_META = {
+    authClientSecret: { kind: 'AuthClientSecret', label: 'Sign-in client secret', hint: 'Client: jellyfin-auth' },
+    bridgeClientSecret: { kind: 'BridgeClientSecret', label: 'Bridge client secret', hint: 'Client: jellyfin-bridge' },
+    seerrApiKey: { kind: 'SeerrApiKey', label: 'Seerr API key', hint: 'Settings > General in Seerr' },
+    webhookHmacSecret: { kind: 'WebhookHmacSecret', label: 'Webhook signing secret', hint: 'Must match MEDIA_BRIDGE_WEBHOOK_SECRET in Keycloak', generate: true }
+};
+
 function actionKind(value) {
     return typeof value === 'number' ? (ACTION_KINDS[value] || String(value)) : String(value || '');
 }
-const SECRET_LABELS = {
-    authClientSecret: { kind: 'AuthClientSecret', label: 'Sign-in client secret' },
-    bridgeClientSecret: { kind: 'BridgeClientSecret', label: 'Bridge client secret' },
-    seerrApiKey: { kind: 'SeerrApiKey', label: 'Seerr API key' },
-    webhookHmacSecret: { kind: 'WebhookHmacSecret', label: 'Webhook signing secret', generate: true }
-};
 
 function escapeHtml(value) {
     return String(value === null || value === undefined ? '' : value)
@@ -21,7 +22,7 @@ function escapeHtml(value) {
         .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-// Jellyfin answers in PascalCase; anonymous objects keep their declared casing. Normalise to camelCase.
+// Jellyfin answers in PascalCase; anonymous objects keep camelCase. Normalize to camelCase.
 function camelize(value) {
     if (Array.isArray(value)) {
         return value.map(camelize);
@@ -40,7 +41,7 @@ function camelize(value) {
 
 function fmtDate(value) {
     if (!value) {
-        return '—';
+        return 'Never';
     }
 
     const d = new Date(value);
@@ -126,9 +127,19 @@ function download(filename, text, mime) {
 
 export default function (view) {
     const $ = function (sel) { return view.querySelector(sel); };
-    const state = { config: null, status: null, users: [], matches: [], matchesLoaded: false, toastTimer: null, modalHandler: null };
+    const state = {
+        config: null,
+        status: null,
+        pending: null,
+        users: [],
+        matches: [],
+        haltedPlanHash: null,
+        toastTimer: null,
+        modalHandler: null,
+        modalCancel: null
+    };
 
-    // ------------------------------------------------------------------ helpers
+    // ------------------------------------------------------------------ shared helpers
     function toast(message, isError) {
         const el = $('#ksToast');
         el.textContent = message;
@@ -157,15 +168,15 @@ export default function (view) {
         }
     }
 
-    // Generic in-page modal. onOk returns false to keep the modal open.
     function openModal(title, bodyHtml, okText, onOk, danger) {
         $('#ksModalTitle').textContent = title;
         $('#ksModalBody').innerHTML = bodyHtml;
         const ok = $('#ksModalOk');
         ok.querySelector('span').textContent = okText || 'OK';
-        ok.style.background = danger ? '#a33' : '';
+        ok.style.background = danger ? '#8f2d2d' : '';
         ok.style.color = danger ? '#fff' : '';
         state.modalHandler = onOk;
+        state.modalCancel = null;
         $('#ksModal').hidden = false;
         const first = $('#ksModalBody').querySelector('input, select');
         if (first) {
@@ -183,13 +194,13 @@ export default function (view) {
         return new Promise(function (resolve) {
             openModal(
                 title,
-                '<div>' + messageHtml + '</div><p>Type <strong>' + escapeHtml(phrase) + '</strong> to confirm.</p>'
+                '<div>' + messageHtml + '</div><p class="ks-small" style="margin:.75rem 0 .35rem;">Type <strong>' + escapeHtml(phrase) + '</strong> to confirm:</p>'
                 + '<input type="text" class="ks-text-input" id="ksConfirmInput" autocomplete="off" />',
                 okText || 'Confirm',
                 function () {
                     const typed = ($('#ksConfirmInput').value || '').trim();
                     if (typed !== phrase) {
-                        toast('Type “' + phrase + '” exactly.', true);
+                        toast('Type "' + phrase + '" exactly.', true);
                         return false;
                     }
 
@@ -224,23 +235,38 @@ export default function (view) {
         }
     });
 
+    function keycloakRoleName() {
+        return (state.status && state.status.jellyfinUserRole) || (state.config && state.config.JellyfinUserRole) || 'jellyfin-user';
+    }
+
+    function seerrRoleName() {
+        return (state.status && state.status.seerrUserRole) || (state.config && state.config.SeerrUserRole) || 'seerr-user';
+    }
+
+    function keycloakUserConsoleUrl(sub) {
+        const base = state.status && state.status.keycloakAdminUsersBaseUrl;
+        return base && sub ? base + '/' + encodeURIComponent(sub) + '/role-mapping' : null;
+    }
+
     // ------------------------------------------------------------------ tabs
     function selectTab(name) {
+        const target = name === 'settings' ? 'settings' : 'users';
         view.querySelectorAll('.ks-tab').forEach(function (tab) {
-            tab.setAttribute('aria-selected', tab.getAttribute('data-tab') === name ? 'true' : 'false');
+            tab.setAttribute('aria-selected', tab.getAttribute('data-tab') === target ? 'true' : 'false');
         });
         view.querySelectorAll('.ks-panel').forEach(function (panel) {
-            panel.hidden = panel.getAttribute('data-panel') !== name;
+            panel.hidden = panel.getAttribute('data-panel') !== target;
         });
         try {
-            sessionStorage.setItem('ks-tab', name);
+            sessionStorage.setItem('ks-tab', target);
         } catch (e) {
             // ignore
         }
 
-        if (name === 'users') {
-            refreshUsersTab();
-        } else if (name === 'diagnostics') {
+        if (target === 'users') {
+            refreshUsersTab(false);
+        } else {
+            renderSettingsState();
             fillDryRunUsers();
         }
     }
@@ -249,14 +275,170 @@ export default function (view) {
         tab.addEventListener('click', function () { selectTab(tab.getAttribute('data-tab')); });
     });
 
-    // ------------------------------------------------------------------ TAB 1: configuration
+    // ------------------------------------------------------------------ secrets (contextual rows)
+    function secretRowHtml(key, secrets) {
+        const meta = SECRET_META[key];
+        const s = (secrets || {})[key] || { isSet: false, source: 'none' };
+        const badge = s.isSet
+            ? chip(s.source === 'env' ? 'Set via env' : 'Saved', 'ok')
+            : chip('Not set', 'warn');
+        const clearBtn = s.isSet && s.source === 'file'
+            ? '<button type="button" class="ks-link-btn danger ks-secret-clear">Clear</button>'
+            : '';
+        const genBtn = meta.generate
+            ? '<button type="button" class="ks-link-btn ks-secret-gen">Generate</button>'
+            : '';
+        return '<div class="ks-secret-row" data-kind="' + escapeHtml(meta.kind) + '">'
+            + '<div class="ks-secret-label">'
+            + '<span class="ks-secret-name">' + escapeHtml(meta.label) + ' ' + badge + '</span>'
+            + '<span class="ks-small ks-muted">' + escapeHtml(s.source === 'env' ? 'Env: ' + s.environmentVariable : meta.hint) + '</span>'
+            + '</div>'
+            + '<input type="password" class="ks-text-input ks-secret-input" autocomplete="new-password" placeholder="' + (s.isSet ? 'Paste new value to replace' : 'Paste secret') + '" />'
+            + '<div class="ks-actions">' + genBtn + '<button type="button" class="ks-link-btn ks-secret-save">Save</button>' + clearBtn + '</div>'
+            + '</div>';
+    }
+
+    function renderAllSecrets(secrets) {
+        $('#ksCoreSecrets').innerHTML = secretRowHtml('authClientSecret', secrets) + secretRowHtml('bridgeClientSecret', secrets);
+        $('#ksWebhookSecretHost').innerHTML = secretRowHtml('webhookHmacSecret', secrets);
+        $('#ksSeerrSecretHost').innerHTML = secretRowHtml('seerrApiKey', secrets);
+    }
+
+    view.querySelector('[data-panel="settings"]').addEventListener('click', function (e) {
+        const row = e.target.closest('.ks-secret-row');
+        if (!row) {
+            return;
+        }
+
+        const kind = row.getAttribute('data-kind');
+        const input = row.querySelector('.ks-secret-input');
+        if (e.target.classList.contains('ks-secret-gen')) {
+            input.value = randomHex(32);
+            input.type = 'text';
+            toast('Secret generated. Copy it into Keycloak MEDIA_BRIDGE_WEBHOOK_SECRET, then click Save.');
+        } else if (e.target.classList.contains('ks-secret-save')) {
+            if (!input.value.trim()) {
+                toast('Paste a secret value first.', true);
+                return;
+            }
+
+            busy(e.target, async function () {
+                await api('POST', 'KeycloakSync/Secrets', { Kind: kind, Value: input.value.trim() });
+                input.value = '';
+                toast('Secret saved.');
+                await loadStatus();
+            });
+        } else if (e.target.classList.contains('ks-secret-clear')) {
+            busy(e.target, async function () {
+                await api('DELETE', 'KeycloakSync/Secrets/' + encodeURIComponent(kind));
+                toast('Secret cleared.');
+                await loadStatus();
+            });
+        }
+    });
+
+    // ------------------------------------------------------------------ sync mode (Preview vs Enforce)
+    async function triggerEnforce(button) {
+        const phrase = await confirmTyped(
+            'Enable automatic sync?',
+            '<p class="ks-small">Any planned actions will run now, and future Keycloak changes (disabling an account or removing roles) will apply automatically to linked non-admin users. Administrators are never touched.</p>',
+            'ENFORCE',
+            'Enable automatic sync');
+        if (!phrase) {
+            return;
+        }
+
+        await busy(button, async function () {
+            const r = await api('POST', 'KeycloakSync/Enforce', { Confirm: phrase });
+            toast('Automatic sync enabled. ' + (r && r.applied ? r.applied.length + ' action(s) applied.' : ''));
+            await loadConfig();
+            await refreshUsersTab(false);
+            renderSettingsState();
+        });
+    }
+
+    async function triggerPreviewMode(button) {
+        await busy(button, async function () {
+            await api('POST', 'KeycloakSync/ShadowMode');
+            toast('Switched to Preview only. Automatic sync is paused.');
+            await loadConfig();
+            await refreshUsersTab(false);
+            renderSettingsState();
+        });
+    }
+
+    // ------------------------------------------------------------------ shared status
+    async function loadStatus() {
+        const s = await api('GET', 'KeycloakSync/Status');
+        state.status = s;
+        renderAllSecrets(s.secrets);
+
+        const parts = [];
+        if (!s.configured) {
+            parts.push('<div class="ks-banner warn"><strong>Not set up yet.</strong> Open the <strong>Settings</strong> tab, enter your Keycloak URL and realm, and paste your client secrets.</div>');
+        }
+
+        (s.alerts || []).filter(function (a) { return a.severity === 'critical'; }).slice(0, 3).forEach(function (a) {
+            parts.push('<div class="ks-banner crit">' + escapeHtml(a.message) + '</div>');
+        });
+        if (s.circuitBreaker && s.circuitBreaker.tripped) {
+            parts.push('<div class="ks-banner crit"><strong>Safety circuit breaker paused automatic sync:</strong> ' + escapeHtml(s.circuitBreaker.reason) + ' Review on the Users tab.</div>');
+        }
+
+        $('#ksStatusBanner').innerHTML = parts.join('');
+        renderSettingsState();
+        return s;
+    }
+
+    // ------------------------------------------------------------------ TAB 2: settings
+    function syncConditionalBoxes() {
+        const inboundOn = $('#ksEnableInbound').checked;
+        $('#ksInboundBox').classList.toggle('ks-hide', !inboundOn);
+
+        const outbound = $('#ksOutboundMode').value;
+        $('#ksGuardSpiBox').classList.toggle('ks-hide', outbound !== 'GuardSpi');
+        $('#ksWebhookSecretHost').classList.toggle('ks-hide', outbound !== 'GuardSpi' || !$('#ksEnableWebhooks').checked);
+
+        const seerrOn = $('#ksEnableSeerr').checked;
+        $('#ksSeerrBox').classList.toggle('ks-hide', !seerrOn);
+    }
+
+    function renderSettingsState() {
+        const shadow = !state.config || state.config.ShadowMode !== false;
+        $('#ksSyncModeControl').innerHTML = shadow
+            ? '<div class="ks-sync-mode">'
+                + '<div>' + chip('Preview only', 'info') + ' <span class="ks-small ks-muted">Planned disables and deletes are listed on the Users tab without changing accounts. Sign-in and manual linking already work.</span></div>'
+                + '<button is="emby-button" type="button" class="raised" id="ksSettingsEnforce"><span>Enable automatic sync…</span></button>'
+                + '</div>'
+            : '<div class="ks-sync-mode">'
+                + '<div>' + chip('Automatic (Enforce)', 'ok') + ' <span class="ks-small ks-muted">Keycloak disables and role removals apply automatically to linked non-admin users.</span></div>'
+                + '<button is="emby-button" type="button" class="raised" id="ksSettingsPreview"><span>Pause (Preview only)</span></button>'
+                + '</div>';
+
+        const s = state.status;
+        if (s) {
+            $('#ksTechStatus').innerHTML = [
+                'Last full sync: ' + fmtDate(s.lastReconcileUtc) + (s.lastReconcileError ? ' ' + chip('error', 'bad') + ' ' + escapeHtml(s.lastReconcileError) : ''),
+                'Last admin events poll: ' + fmtDate(s.lastAdminEventsPollUtc) + (s.lastAdminEventsError ? ' ' + chip('error', 'bad') + ' ' + escapeHtml(s.lastAdminEventsError) : ''),
+                'Last webhook received: ' + fmtDate(s.lastWebhookUtc),
+                'Pinned issuer: ' + escapeHtml(s.pinnedIssuer || 'Not pinned yet') + (s.pinnedIssuer ? ' <button type="button" class="ks-link-btn" id="ksRepin">Reset pin…</button>' : '')
+            ].map(function (line) { return '<div style="margin-bottom:.25rem;">' + line + '</div>'; }).join('');
+        }
+    }
+
     function applyConfigToForm(cfg) {
         view.querySelectorAll('[data-cfg]').forEach(function (el) {
             const key = el.getAttribute('data-cfg');
             const type = el.getAttribute('data-type');
             let value = cfg[key];
-            if (key === 'OutboundMode' && typeof value === 'number') {
-                value = OUTBOUND_MODES[value] || 'Disabled';
+            if (key === 'OutboundMode') {
+                if (typeof value === 'number') {
+                    value = OUTBOUND_MODES[value] || 'Disabled';
+                }
+
+                if (value !== 'Disabled' && value !== 'GuardSpi' && value !== 'DedicatedRealm') {
+                    value = 'Disabled';
+                }
             }
 
             if (el.type === 'checkbox') {
@@ -267,7 +449,8 @@ export default function (view) {
                 el.value = value === null || value === undefined ? '' : value;
             }
         });
-        renderShadowNotice();
+        syncConditionalBoxes();
+        renderSettingsState();
     }
 
     function readFormInto(cfg) {
@@ -296,19 +479,20 @@ export default function (view) {
     }
 
     async function saveConfig() {
-        // Re-read first so a shadow-mode change made elsewhere is never overwritten by this form.
         const fresh = await ApiClient.getPluginConfiguration(PLUGIN_ID);
         const cfg = readFormInto(fresh);
-        if (cfg.OutboundMode === 'ManageUsersInterlockOnly' || cfg.OutboundMode === 'FineGrainedV2') {
-            throw new Error('That backend cannot be verified and is refused. Outbound changes on a shared realm require the Guard SPI (or a verified dedicated realm).');
-        }
-
         const result = await ApiClient.updatePluginConfiguration(PLUGIN_ID, cfg);
         state.config = cfg;
         Dashboard.processPluginConfigurationUpdateResult(result);
-        renderShadowNotice();
+        syncConditionalBoxes();
+        renderSettingsState();
         await loadStatus();
     }
+
+    $('#ksEnableInbound').addEventListener('change', syncConditionalBoxes);
+    $('#ksOutboundMode').addEventListener('change', syncConditionalBoxes);
+    $('#ksEnableWebhooks').addEventListener('change', syncConditionalBoxes);
+    $('#ksEnableSeerr').addEventListener('change', syncConditionalBoxes);
 
     $('#ksConfigForm').addEventListener('submit', function (e) {
         e.preventDefault();
@@ -316,41 +500,38 @@ export default function (view) {
         return false;
     });
 
-    function renderShadowNotice() {
-        const shadow = !state.config || state.config.ShadowMode !== false;
-        $('#ksShadowNotice').innerHTML = shadow
-            ? '<div class="ks-banner info"><strong>Preview mode (Shadow mode) is ON</strong>: manual linking and Keycloak sign-in already work right now. Automatic sync from Keycloak (disabling users, deleting users, or changing Seerr access) only records what it <em>would</em> do. Review planned changes in “Users &amp; Sync” before switching to enforce.</div>'
-            : '<div class="ks-banner warn"><strong>Enforce mode is ON</strong>: changes in Keycloak (disabling accounts or removing access roles) apply automatically to linked non-admin users.</div>';
-    }
+    $('#ksSyncModeControl').addEventListener('click', function (e) {
+        const btn = e.target.closest('button');
+        if (!btn) {
+            return;
+        }
+
+        if (btn.id === 'ksSettingsEnforce') {
+            triggerEnforce(btn);
+        } else if (btn.id === 'ksSettingsPreview') {
+            triggerPreviewMode(btn);
+        }
+    });
 
     $('#ksDiscover').addEventListener('click', function (e) {
-        const button = e.currentTarget;
-        busy(button, async function () {
+        busy(e.currentTarget, async function () {
             await saveConfig();
             const r = await api('POST', 'KeycloakSync/Discover');
             const host = $('#ksDiscoverResult');
             if (!r || !r.ok) {
-                host.innerHTML = '<div class="ks-banner crit">' + escapeHtml(r ? r.error : 'Discovery failed.') + '</div>';
+                host.innerHTML = '<div class="ks-banner crit">' + escapeHtml(r ? r.error : 'Connection test failed.') + '</div>';
                 return;
             }
 
             const ep = r.endpoints || {};
             let html = '<div class="ks-banner ' + (ep.issuerMatches ? 'info' : 'crit') + '">'
-                + '<div><strong>Issuer:</strong> ' + escapeHtml(ep.issuer) + ' ' + (ep.issuerMatches ? chip('matches', 'ok') : chip('expected ' + ep.expectedIssuer, 'bad')) + '</div>'
-                + '<div><strong>Token endpoint:</strong> ' + escapeHtml(ep.tokenEndpoint) + (ep.rewrittenToInternal ? ' ' + chip('via internal URL', 'info') : '') + '</div>'
-                + '<div><strong>Direct grant advertised:</strong> ' + ((ep.grantTypesSupported || []).indexOf('password') >= 0 ? chip('yes', 'ok') : chip('no', 'bad')) + '</div>';
+                + '<div><strong>Connected:</strong> ' + escapeHtml(ep.issuer) + ' ' + (ep.issuerMatches ? chip('OK', 'ok') : chip('Issuer mismatch', 'bad')) + '</div>';
             if (r.mode) {
-                html += '<div><strong>Bridge mode:</strong> ' + escapeHtml(r.mode.label) + '</div>';
-                if ((r.mode.missingReadRoles || []).length) {
-                    html += '<div>' + chip('missing', 'warn') + ' ' + escapeHtml(r.mode.missingReadRoles.join(', ')) + '</div>';
-                }
-                if ((r.mode.dangerousRoles || []).length) {
-                    html += '<div>' + chip('over-privileged', 'bad') + ' ' + escapeHtml(r.mode.dangerousRoles.join(', ')) + '</div>';
-                }
+                html += '<div><strong>Bridge:</strong> ' + escapeHtml(r.mode.label) + '</div>';
             } else if (r.modeError) {
-                html += '<div>' + chip('bridge', 'bad') + ' ' + escapeHtml(r.modeError) + '</div>';
+                html += '<div>' + chip('Bridge error', 'bad') + ' ' + escapeHtml(r.modeError) + '</div>';
             } else {
-                html += '<div class="ks-muted">Add the bridge secret to check the service account.</div>';
+                html += '<div class="ks-small ks-muted">Paste the Bridge client secret in step 2 to verify service account access.</div>';
             }
 
             host.innerHTML = html + '</div>';
@@ -381,82 +562,7 @@ export default function (view) {
         });
     });
 
-    // ------------------------------------------------------------------ secrets
-    function renderSecrets(secrets) {
-        const host = $('#ksSecrets');
-        host.innerHTML = Object.keys(SECRET_LABELS).map(function (key) {
-            const meta = SECRET_LABELS[key];
-            const s = (secrets || {})[key] || { isSet: false, source: 'none' };
-            const badge = s.isSet
-                ? chip(s.source === 'env' ? 'set (env ' + s.environmentVariable + ')' : 'set (file)', 'ok')
-                : chip('not set', 'warn');
-            return '<div class="ks-secret-row" data-kind="' + escapeHtml(meta.kind) + '">'
-                + '<div><div>' + escapeHtml(meta.label) + '</div><div class="ks-small">' + badge + '</div></div>'
-                + '<input type="password" class="ks-text-input ks-secret-input" autocomplete="new-password" placeholder="' + (s.isSet ? 'Enter a new value to replace' : 'Paste the value') + '" />'
-                + '<div class="ks-actions" style="margin-top:0;">'
-                + (meta.generate ? '<button type="button" class="ks-link-btn ks-secret-gen">Generate</button>' : '')
-                + '<button type="button" class="ks-link-btn ks-secret-save">Save</button>'
-                + (s.isSet && s.source === 'file' ? '<button type="button" class="ks-link-btn danger ks-secret-clear">Clear</button>' : '')
-                + '</div></div>';
-        }).join('');
-    }
-
-    $('#ksSecrets').addEventListener('click', function (e) {
-        const row = e.target.closest('.ks-secret-row');
-        if (!row) {
-            return;
-        }
-
-        const kind = row.getAttribute('data-kind');
-        const input = row.querySelector('.ks-secret-input');
-        if (e.target.classList.contains('ks-secret-gen')) {
-            input.value = randomHex(32);
-            input.type = 'text';
-            toast('Generated. Copy it into the Guard SPI configuration now, then Save. It is not shown again.');
-        } else if (e.target.classList.contains('ks-secret-save')) {
-            if (!input.value.trim()) {
-                toast('Enter a value first.', true);
-                return;
-            }
-
-            busy(e.target, async function () {
-                await api('POST', 'KeycloakSync/Secrets', { Kind: kind, Value: input.value.trim() });
-                input.value = '';
-                toast('Secret saved.');
-                await loadStatus();
-            });
-        } else if (e.target.classList.contains('ks-secret-clear')) {
-            busy(e.target, async function () {
-                await api('DELETE', 'KeycloakSync/Secrets/' + encodeURIComponent(kind));
-                toast('Secret cleared.');
-                await loadStatus();
-            });
-        }
-    });
-
-    // ------------------------------------------------------------------ status (shared)
-    async function loadStatus() {
-        const s = await api('GET', 'KeycloakSync/Status');
-        state.status = s;
-        renderSecrets(s.secrets);
-        const banner = $('#ksStatusBanner');
-        const parts = [];
-        if (!s.configured) {
-            parts.push('<div class="ks-banner warn">Not configured yet: start with “1 · Setup”.</div>');
-        }
-
-        (s.alerts || []).filter(function (a) { return a.severity === 'critical'; }).slice(0, 3).forEach(function (a) {
-            parts.push('<div class="ks-banner crit">' + escapeHtml(a.message) + '</div>');
-        });
-        if (s.circuitBreaker && s.circuitBreaker.tripped) {
-            parts.push('<div class="ks-banner crit">Circuit breaker tripped: ' + escapeHtml(s.circuitBreaker.reason) + ' Review in “Users &amp; Sync”.</div>');
-        }
-
-        banner.innerHTML = parts.join('');
-        return s;
-    }
-
-    // ------------------------------------------------------------------ TAB 2: diagnostics
+    // ------------------------------------------------------------------ troubleshooting tools
     function healthStatusName(value) {
         return typeof value === 'number' ? (HEALTH_STATUS[value] || 'Info') : String(value || 'Info');
     }
@@ -468,25 +574,17 @@ export default function (view) {
                 TestPassword: $('#ksHealthPassword').value || null
             });
             $('#ksHealthPassword').value = '';
-            let lastCategory = null;
             const rows = (items || []).map(function (item) {
                 const status = healthStatusName(item.status);
-                let html = '';
-                if (item.category !== lastCategory) {
-                    lastCategory = item.category;
-                    html += '<tr><th colspan="3">' + escapeHtml(item.category) + '</th></tr>';
-                }
-
-                html += '<tr><td class="ks-nowrap">' + chip(status, status.toLowerCase()) + '</td><td>' + escapeHtml(item.title) + '</td><td>'
+                return '<tr><td class="ks-nowrap">' + chip(status, status.toLowerCase()) + '</td><td>' + escapeHtml(item.title) + '</td><td>'
                     + escapeHtml(item.detail)
                     + (item.remediation ? '<pre class="ks-pre">' + escapeHtml(item.remediation) + '</pre>' : '')
                     + '</td></tr>';
-                return html;
             }).join('');
             const counts = {};
             (items || []).forEach(function (i) { const n = healthStatusName(i.status); counts[n] = (counts[n] || 0) + 1; });
-            $('#ksHealthResult').innerHTML = '<p>' + Object.keys(counts).map(function (k) { return chip(k + ': ' + counts[k], k.toLowerCase()); }).join(' ') + '</p>'
-                + '<div class="ks-table-wrap"><table class="ks-table">' + rows + '</table></div>';
+            $('#ksHealthResult').innerHTML = '<p style="margin:.4rem 0;">' + Object.keys(counts).map(function (k) { return chip(k + ': ' + counts[k], k.toLowerCase()); }).join(' ') + '</p>'
+                + '<div class="ks-table-wrap"><table class="ks-table ks-small">' + rows + '</table></div>';
         });
     });
 
@@ -495,11 +593,11 @@ export default function (view) {
         api('GET', 'KeycloakSync/Users').then(function (users) {
             state.users = users || [];
             const current = select.value;
-            select.innerHTML = '<option value="">—</option>' + state.users.filter(function (u) { return u.link; }).map(function (u) {
-                return '<option value="' + escapeHtml(u.jellyfinUserId) + '">' + escapeHtml(u.username) + ' → ' + escapeHtml(u.link.keycloakUsername) + '</option>';
+            select.innerHTML = '<option value="">Select a user</option>' + state.users.filter(function (u) { return u.link; }).map(function (u) {
+                return '<option value="' + escapeHtml(u.jellyfinUserId) + '">' + escapeHtml(u.username) + ' (' + escapeHtml(u.link.keycloakUsername) + ')</option>';
             }).join('');
             select.value = current;
-        }).catch(function () { /* the tab still works with a Keycloak name */ });
+        }).catch(function () { /* optional convenience */ });
     }
 
     $('#ksRunDry').addEventListener('click', function (e) {
@@ -520,26 +618,16 @@ export default function (view) {
             let html = '';
             (r.errors || []).forEach(function (err) { html += '<div class="ks-banner crit">' + escapeHtml(err) + '</div>'; });
             if (r.keycloakUser) {
-                html += '<p><strong>' + escapeHtml(r.keycloakUser.username) + '</strong> <span class="ks-muted">(' + escapeHtml(r.keycloakUser.id) + ')</span>'
-                    + (r.jellyfinUsername ? ' → Jellyfin <strong>' + escapeHtml(r.jellyfinUsername) + '</strong>' : ' · no linked Jellyfin user') + '</p>';
+                html += '<p class="ks-small"><strong>' + escapeHtml(r.keycloakUser.username) + '</strong>'
+                    + (r.jellyfinUsername ? ' linked to Jellyfin <strong>' + escapeHtml(r.jellyfinUsername) + '</strong>' : ' (no linked Jellyfin user)') + '</p>';
             }
 
             (r.decisions || []).forEach(function (d) {
-                html += '<h4 style="margin:.75rem 0 .25rem;">' + escapeHtml(d.capability) + ' ' + (d.allowed ? chip('ALLOW', 'ok') : chip('DENY', 'bad')) + '</h4>'
+                html += '<div style="margin:.6rem 0 .25rem;"><strong>' + escapeHtml(d.capability) + '</strong> ' + (d.allowed ? chip('ALLOW', 'ok') : chip('DENY', 'bad')) + '</div>'
                     + '<table class="ks-table ks-small">' + (d.gates || []).map(function (g) {
                         return '<tr><td class="ks-nowrap">' + (g.passed ? chip('pass', 'ok') : chip('blocks', 'bad')) + '</td><td>' + escapeHtml(g.gate) + '</td><td>' + escapeHtml(g.detail) + '</td></tr>';
                     }).join('') + '</table>';
             });
-            const ev = r.evaluation;
-            if (ev) {
-                html += '<details style="margin-top:.75rem;"><summary>Groups and effective roles</summary>'
-                    + '<pre class="ks-pre">' + escapeHtml('Groups: ' + (ev.groups || []).join(', ')
-                        + '\nRealm roles: ' + (ev.effectiveRealmRoles || []).join(', ')
-                        + '\nClient roles: ' + (ev.effectiveClientRoles || []).join(', ')
-                        + '\nOutside the media-only allow-list: ' + ((ev.remainingRoles || []).join(', ') || 'none')
-                        + ((ev.notes || []).length ? '\nNotes: ' + ev.notes.join('; ') : '')) + '</pre></details>';
-            }
-
             host.innerHTML = html;
         });
     });
@@ -547,31 +635,73 @@ export default function (view) {
     $('#ksRunSmoke').addEventListener('click', async function (e) {
         const button = e.currentTarget;
         const phrase = await confirmTyped(
-            'Run the end-to-end smoke test?',
-            'This creates and then deletes a disposable account in Keycloak and Jellyfin.',
+            'Run end-to-end self-test?',
+            '<p class="ks-small">Creates a temporary test account in Keycloak and Jellyfin, verifies sign-in and password sync, then deletes both.</p>',
             'RUN SMOKE TEST',
-            'Run');
+            'Run self-test');
         if (!phrase) {
             return;
         }
 
         busy(button, async function () {
             const r = await api('POST', 'KeycloakSync/SmokeTest', { Confirm: phrase });
-            $('#ksSmokeResult').innerHTML = '<p>' + escapeHtml(r.username) + ' ' + (r.passed ? chip('PASSED', 'ok') : chip('FAILED', 'bad')) + '</p>'
+            $('#ksSmokeResult').innerHTML = '<p class="ks-small">' + escapeHtml(r.username) + ' ' + (r.passed ? chip('PASSED', 'ok') : chip('FAILED', 'bad')) + '</p>'
                 + '<table class="ks-table ks-small">' + (r.steps || []).map(function (s) {
                     return '<tr><td class="ks-nowrap">' + (s.passed ? chip('ok', 'ok') : chip('fail', 'bad')) + '</td><td>' + escapeHtml(s.step) + '</td><td>' + escapeHtml(s.detail) + '</td></tr>';
                 }).join('') + '</table>';
         });
     });
 
-    // ------------------------------------------------------------------ TAB 3: users & sync
+    $('#ksRevertAll').addEventListener('click', async function (e) {
+        const button = e.currentTarget;
+        const phrase = await confirmTyped(
+            'Revert every user to local sign-in?',
+            '<p class="ks-small">Moves every Keycloak-linked user back to Jellyfin local sign-in with a new random password. You must then set new local passwords in Dashboard &gt; Users.</p>',
+            'REVERT ALL',
+            'Revert all');
+        if (!phrase) {
+            return;
+        }
+
+        busy(button, async function () {
+            const r = await api('POST', 'KeycloakSync/RevertAll', { Confirm: phrase });
+            toast('Reverted ' + (r.reverted || []).length + ' user(s).' + ((r.failed || []).length ? ' Failed: ' + r.failed.join(', ') : ''), (r.failed || []).length > 0);
+            await refreshUsersTab(false);
+        });
+    });
+
+    $('#ksTechStatus').addEventListener('click', async function (e) {
+        const target = e.target.closest('#ksRepin');
+        if (!target) {
+            return;
+        }
+
+        const phrase = await confirmTyped(
+            'Reset pinned issuer?',
+            '<p class="ks-small">Use only after moving your Keycloak URL or realm, or to reset an unreadable sync-state.json. The next sync cycle pins the current issuer.</p>',
+            'APPROVE',
+            'Reset pin');
+        if (phrase) {
+            busy(target, async function () {
+                const r = await api('POST', 'KeycloakSync/Issuer/Repin', { Confirm: phrase });
+                toast((r && r.message) || 'Issuer pin cleared.');
+                await loadStatus();
+            });
+        }
+    });
+
+    // ------------------------------------------------------------------ TAB 1: users
     async function refreshUsersTab(showEmptyMatches) {
         try {
             const results = await Promise.all([loadStatus(), api('GET', 'KeycloakSync/PendingActions'), api('GET', 'KeycloakSync/Users')]);
-            renderSyncState(results[0], results[1]);
+            state.pending = results[1];
+            renderUsersHeader(results[0], results[1]);
             state.users = results[2] || [];
             renderUsers();
-            await loadAudit();
+            if ($('#ksAuditDetails').open) {
+                await loadAudit();
+            }
+
             if (results[0] && results[0].configured) {
                 await loadMatches(!!showEmptyMatches);
             } else {
@@ -582,6 +712,77 @@ export default function (view) {
         }
     }
 
+    function actionsTable(actions) {
+        if (!actions || !actions.length) {
+            return '';
+        }
+
+        return '<div class="ks-table-wrap" style="margin-top:.6rem;"><table class="ks-table ks-small"><thead><tr><th>Planned action</th><th>User</th><th>Reason</th><th>Planned</th></tr></thead><tbody>'
+            + actions.map(function (a) {
+                const kind = actionKind(a.kind);
+                return '<tr><td>' + chip(kind, /Delete/.test(kind) ? 'bad' : 'warn') + '</td><td>' + escapeHtml(a.jellyfinUsername) + '</td><td>' + escapeHtml(a.reason) + '</td><td class="ks-nowrap">' + fmtDate(a.plannedAtUtc) + '</td></tr>';
+            }).join('') + '</tbody></table></div>';
+    }
+
+    function renderUsersHeader(status, pending) {
+        const dotCls = !status.configured ? 'warn' : (status.circuitBreaker && status.circuitBreaker.tripped ? 'bad' : 'ok');
+        const parts = [
+            '<span class="ks-dot ' + dotCls + '"></span>',
+            '<span><strong>' + escapeHtml(status.linkedUsers) + '</strong> of ' + escapeHtml(status.totalUsers) + ' linked</span>'
+        ];
+        if (typeof status.localBreakGlassAdmins === 'number') {
+            parts.push('<span class="ks-muted">' + escapeHtml(status.localBreakGlassAdmins) + ' local backup admin' + (status.localBreakGlassAdmins === 1 ? '' : 's') + '</span>');
+        }
+
+        const inboundOn = !state.config || state.config.EnableInboundSync !== false;
+        if (inboundOn) {
+            if (pending && pending.shadowMode) {
+                parts.push(chip('Preview only', 'info'));
+                parts.push('<button type="button" class="ks-link-btn" id="ksQuickEnforce">Enable automatic sync…</button>');
+            } else {
+                parts.push(chip('Auto-sync on', 'ok'));
+                parts.push('<button type="button" class="ks-link-btn" id="ksQuickPreview">Pause sync</button>');
+            }
+        } else {
+            parts.push(chip('Auto-sync off', 'neutral'));
+        }
+
+        $('#ksSyncSummary').innerHTML = parts.join('');
+        $('#ksCreateMedia').classList.toggle('ks-hide', !status.outboundAvailable);
+
+        const planned = (pending && pending.pending) || [];
+        if (inboundOn && pending && pending.shadowMode && planned.length > 0) {
+            $('#ksPreviewBar').innerHTML = '<div class="ks-banner info">'
+                + '<strong>Preview of pending automatic sync actions (' + escapeHtml(planned.length) + '):</strong> review what will run when you enable automatic sync.'
+                + actionsTable(planned)
+                + '<div class="ks-actions ks-actions-mt"><button is="emby-button" type="button" class="raised button-submit" id="ksEnforce"><span>Approve &amp; enable automatic sync…</span></button></div>'
+                + '</div>';
+        } else {
+            $('#ksPreviewBar').innerHTML = '';
+        }
+
+        const breaker = (pending && pending.circuitBreaker) || (status && status.circuitBreaker);
+        $('#ksBreakerBanner').innerHTML = breaker && breaker.tripped
+            ? '<div class="ks-banner crit"><strong>Circuit breaker paused sync</strong> (' + fmtDate(breaker.trippedAtUtc) + '): ' + escapeHtml(breaker.reason)
+                + actionsTable(breaker.haltedActions)
+                + '<div class="ks-small" style="margin-top:.5rem;">Plan hash: <code>' + escapeHtml(breaker.haltedPlanHash || '-') + '</code></div>'
+                + '<div class="ks-actions ks-actions-mt"><button is="emby-button" type="button" class="raised" id="ksApproveBreaker"' + (breaker.haltedPlanHash ? '' : ' disabled') + '><span>Approve this batch once…</span></button></div></div>'
+            : '';
+        state.haltedPlanHash = breaker && breaker.tripped ? (breaker.haltedPlanHash || null) : null;
+
+        let alertsHtml = (status.alerts || []).map(function (a) {
+            return '<div class="ks-banner ' + (a.severity === 'critical' ? 'crit' : 'warn') + '">' + fmtDate(a.raisedAtUtc) + ' · ' + escapeHtml(a.message)
+                + ' <button type="button" class="ks-link-btn ks-dismiss" data-id="' + escapeHtml(a.id) + '">Dismiss</button></div>';
+        }).join('');
+        const stateError = status.syncStateError || (pending && pending.syncStateError);
+        if (stateError) {
+            alertsHtml = '<div class="ks-banner crit"><strong>Sync paused:</strong> sync-state.json is unreadable (' + escapeHtml(stateError) + '). Reset it under Settings &gt; Troubleshooting.</div>' + alertsHtml;
+        }
+
+        $('#ksAlerts').innerHTML = alertsHtml;
+    }
+
+    // ------------------------------------------------------------------ suggested matches
     async function loadMatches(showEmpty) {
         const host = $('#ksMatchesHost');
         try {
@@ -589,19 +790,18 @@ export default function (view) {
             if (r && r.error) {
                 state.matches = [];
                 if (showEmpty) {
-                    host.innerHTML = '<div class="ks-banner warn">Could not scan for matching accounts: ' + escapeHtml(r.error) + '</div>';
+                    host.innerHTML = '<div class="ks-banner warn">Could not check matching accounts: ' + escapeHtml(r.error) + '</div>';
                 }
 
                 return;
             }
 
             state.matches = (r && r.matches) || [];
-            state.matchesLoaded = true;
             renderMatches(showEmpty, r ? r.checkedUsers : 0);
         } catch (err) {
             state.matches = [];
             if (showEmpty) {
-                host.innerHTML = '<div class="ks-banner warn">Could not scan for matching accounts: ' + escapeHtml(await readError(err)) + '</div>';
+                host.innerHTML = '<div class="ks-banner warn">Could not check matching accounts: ' + escapeHtml(await readError(err)) + '</div>';
             }
         }
     }
@@ -611,37 +811,37 @@ export default function (view) {
         const matches = state.matches || [];
         if (!matches.length) {
             host.innerHTML = showEmpty
-                ? '<div class="ks-box"><p class="ks-small ks-muted" style="margin:0;">Checked ' + escapeHtml(checkedUsers || 0) + ' unlinked Jellyfin account(s): no matching unlinked Keycloak usernames found.</p></div>'
+                ? '<div class="ks-well"><p class="ks-small ks-muted" style="margin:0;">Checked ' + escapeHtml(checkedUsers || 0) + ' unlinked Jellyfin account(s): no matching Keycloak usernames found. Use <strong>Create in Keycloak</strong> on any row below to create a new Keycloak account for them.</p></div>'
                 : '';
             return;
         }
 
         const rows = matches.map(function (m) {
             const readiness = !m.canLink
-                ? chip('break-glass admin', 'neutral') + '<div class="ks-small ks-muted">' + escapeHtml(m.cannotLinkReason || '') + '</div>'
+                ? chip('Local backup admin', 'neutral') + '<div class="ks-small ks-muted">' + escapeHtml(m.cannotLinkReason || '') + '</div>'
                 : m.readyToSignIn
-                    ? chip('Ready to sign in', 'ok')
+                    ? chip('Ready', 'ok')
                     : chip('Needs setup', 'warn') + '<div class="ks-small ks-muted">' + (m.warnings || []).map(escapeHtml).join(' ') + '</div>';
             const linkBtn = m.canLink
-                ? '<button type="button" class="ks-link-btn ks-match-one" data-jf="' + escapeHtml(m.jellyfinUserId) + '" title="Switch ' + escapeHtml(m.jellyfinUsername) + ' from their local Jellyfin password to their Keycloak password.">Link…</button>'
-                : '<span class="ks-small ks-muted" title="' + escapeHtml(m.cannotLinkReason || '') + '">local break-glass</span>';
+                ? '<button type="button" class="ks-link-btn ks-match-one" data-jf="' + escapeHtml(m.jellyfinUserId) + '">Link</button>'
+                : '<span class="ks-small ks-muted">Keep local</span>';
             return '<tr>'
                 + '<td><input type="checkbox" class="ks-match-pick" value="' + escapeHtml(m.jellyfinUserId) + '"' + (m.canLink ? '' : ' disabled') + ' /></td>'
                 + '<td><strong>' + escapeHtml(m.jellyfinUsername) + '</strong>' + (m.isAdministrator ? ' ' + chip('admin', 'neutral') : '') + '</td>'
                 + '<td>' + escapeHtml(m.keycloakUsername) + (m.keycloakEmail ? ' <span class="ks-small ks-muted">(' + escapeHtml(m.keycloakEmail) + ')</span>' : '') + '</td>'
                 + '<td>' + readiness + '</td>'
-                + '<td class="ks-nowrap">' + linkBtn + '</td>'
+                + '<td class="ks-right ks-nowrap">' + linkBtn + '</td>'
                 + '</tr>';
         }).join('');
 
         const hasReady = matches.some(function (m) { return m.canLink && m.readyToSignIn; });
-        host.innerHTML = '<div class="ks-box">'
-            + '<h4>Suggested matches (' + escapeHtml(matches.length) + ' existing Jellyfin ↔ Keycloak account' + (matches.length === 1 ? '' : 's') + ')</h4>'
-            + '<p class="ks-small ks-muted" style="margin:0 0 .6rem;">These unlinked Jellyfin users have the same username in Keycloak. Passwords cannot be compared or copied between Jellyfin and Keycloak — <strong>linking switches a user to their Keycloak password</strong> (watch history and paired devices stay intact). Leave a user unchecked to keep them on a separate local Jellyfin password.</p>'
+        host.innerHTML = '<div class="ks-well">'
+            + '<h4>Existing Keycloak matches (' + escapeHtml(matches.length) + ')</h4>'
+            + '<p class="ks-small ks-muted" style="margin:0 0 .6rem;">These Jellyfin users already have an account with the same username in Keycloak. Linking switches them to their Keycloak password while keeping watch history and paired devices.</p>'
             + '<div class="ks-table-wrap"><table class="ks-table ks-small"><thead><tr>'
-            + '<th></th><th>Jellyfin user</th><th>Keycloak account</th><th>Readiness</th><th>Action</th>'
+            + '<th></th><th>Jellyfin user</th><th>Keycloak account</th><th>Status</th><th class="ks-right">Action</th>'
             + '</tr></thead><tbody>' + rows + '</tbody></table></div>'
-            + '<div class="ks-actions">'
+            + '<div class="ks-actions ks-actions-mt">'
             + '<button is="emby-button" type="button" class="raised button-submit" id="ksLinkSelected"><span>Link selected…</span></button>'
             + (hasReady ? '<button type="button" class="ks-link-btn" id="ksSelectReady">Select ready</button>' : '')
             + '<button type="button" class="ks-link-btn" id="ksDismissMatches">Hide</button>'
@@ -650,7 +850,7 @@ export default function (view) {
 
     function confirmAndLinkMatches(selected) {
         if (!selected.length) {
-            toast('Select at least one matching account first.', true);
+            toast('Select at least one account first.', true);
             return;
         }
 
@@ -663,13 +863,13 @@ export default function (view) {
         });
 
         let body = '<p>Switch <strong>' + escapeHtml(selected.map(function (m) { return m.jellyfinUsername; }).join(', ')) + '</strong> to sign in with their <strong>Keycloak password</strong>?</p>'
-            + '<p class="ks-small ks-muted">Watch history, favorites, and paired devices stay intact. Their old local Jellyfin password stops working immediately (you can revert to a local password anytime).</p>';
+            + '<p class="ks-small ks-muted">Watch history, favorites, and paired devices stay intact. Their local Jellyfin password stops working (you can revert to local anytime).</p>';
         if (hasAdmin) {
-            body += '<div class="ks-banner info ks-small"><strong>Administrator note:</strong> linked administrators sign in with Keycloak while automatic disable/delete and outbound Keycloak writes stay permanently blocked. At least one other enabled administrator must stay on local sign-in as a break-glass fallback.</div>';
+            body += '<div class="ks-banner info ks-small"><strong>Administrator note:</strong> linked administrators sign in with Keycloak while automatic disable, delete, and Keycloak writes stay blocked. At least one other enabled local admin stays as backup.</div>';
         }
 
         if (warnings.length) {
-            body += '<div class="ks-banner warn ks-small"><strong>Heads up before linking:</strong><ul style="margin:.35rem 0 0 1.2rem;padding:0;">' + warnings.join('') + '</ul></div>';
+            body += '<div class="ks-banner warn ks-small"><strong>Before they sign in:</strong><ul style="margin:.35rem 0 0 1.2rem;padding:0;">' + warnings.join('') + '</ul></div>';
         }
 
         openModal(
@@ -698,157 +898,144 @@ export default function (view) {
             });
     }
 
-    function actionsTable(actions) {
-        if (!actions || !actions.length) {
-            return '<p class="ks-muted">Nothing planned right now.</p>';
+    // ------------------------------------------------------------------ users table
+    function signInCell(u) {
+        const link = u.link;
+        const role = keycloakRoleName();
+        let main = '';
+        if (u.provider !== 'Keycloak') {
+            main = u.provider === 'Local' ? chip('Local', 'neutral') : chip(u.provider, 'warn');
+        } else if (link && link.keycloakEnabled === false) {
+            main = chip('Keycloak', 'ok') + ' ' + chip('Disabled in KC', 'warn');
+        } else if (link && link.hasJellyfinRole === false) {
+            main = chip('Keycloak', 'ok') + ' <span title="Sign-in will fail until you assign the ' + escapeHtml(role) + ' role in Keycloak.">' + chip('Needs ' + role, 'warn') + '</span>';
+        } else if (link && link.hasJellyfinRole === true) {
+            main = '<span title="Ready to sign in with Keycloak password.">' + chip('Keycloak (ready)', 'ok') + '</span>';
+        } else {
+            main = chip('Keycloak', 'ok');
         }
 
-        return '<div class="ks-table-wrap"><table class="ks-table ks-small"><thead><tr><th>Action</th><th>User</th><th>Reason</th><th>Planned</th></tr></thead><tbody>'
-            + actions.map(function (a) {
-                const kind = actionKind(a.kind);
-                return '<tr><td>' + chip(kind, /Delete/.test(kind) ? 'bad' : 'warn') + '</td><td>' + escapeHtml(a.jellyfinUsername) + '</td><td>' + escapeHtml(a.reason) + '</td><td class="ks-nowrap">' + fmtDate(a.plannedAtUtc) + '</td></tr>';
-            }).join('') + '</tbody></table></div>';
-    }
-
-    function renderSyncState(status, pending) {
-        $('#ksShadowBanner').innerHTML = pending && pending.shadowMode
-            ? '<div class="ks-banner info"><strong>Preview mode (Shadow mode) is ON</strong> — manual linking and Keycloak sign-in already work right now. Automatic sync from Keycloak (disabling users, deleting users, or changing Seerr permissions) is preview-only; any actions it <em>would</em> take appear below.'
-                + actionsTable(pending.pending)
-                + '<div class="ks-actions"><button is="emby-button" type="button" class="raised button-submit" id="ksEnforce" title="Applies any planned actions above and turns on automatic Keycloak → Jellyfin sync."><span>Approve &amp; switch to enforce…</span></button></div></div>'
-            : '<div class="ks-banner warn"><strong>Enforce mode is ON</strong> — changes in Keycloak (disabling accounts or removing access roles) apply automatically to linked non-admin users. <button type="button" class="ks-link-btn" id="ksBackToShadow">Return to preview (shadow) mode</button></div>';
-
-        const breaker = (pending && pending.circuitBreaker) || (status && status.circuitBreaker);
-        $('#ksBreakerBanner').innerHTML = breaker && breaker.tripped
-            ? '<div class="ks-banner crit"><strong>Circuit breaker tripped</strong> ' + fmtDate(breaker.trippedAtUtc) + ': ' + escapeHtml(breaker.reason)
-                + actionsTable(breaker.haltedActions)
-                + '<div class="ks-small">Plan hash: <code id="ksPlanHash">' + escapeHtml(breaker.haltedPlanHash || '—') + '</code></div>'
-                + '<div class="ks-actions"><button is="emby-button" type="button" class="raised" id="ksApproveBreaker"' + (breaker.haltedPlanHash ? '' : ' disabled') + '><span>Approve this exact plan once…</span></button></div></div>'
-            : '';
-        state.haltedPlanHash = breaker && breaker.tripped ? (breaker.haltedPlanHash || null) : null;
-
-        $('#ksAlerts').innerHTML = (status.alerts || []).map(function (a) {
-            return '<div class="ks-banner ' + (a.severity === 'critical' ? 'crit' : 'warn') + '">' + fmtDate(a.raisedAtUtc) + ' · ' + escapeHtml(a.message)
-                + ' <button type="button" class="ks-link-btn ks-dismiss" data-id="' + escapeHtml(a.id) + '">Dismiss</button></div>';
-        }).join('');
-
-        const stateError = status.syncStateError || (pending && pending.syncStateError);
-        if (stateError) {
-            $('#ksAlerts').innerHTML = '<div class="ks-banner crit"><strong>Inbound sync halted</strong>: sync-state.json is unreadable (' + escapeHtml(stateError)
-                + '). <button type="button" class="ks-link-btn" id="ksRepin">Reset state…</button></div>' + $('#ksAlerts').innerHTML;
+        let extra = '';
+        if (u.status !== 'Active') {
+            extra += '<div class="ks-small ks-muted" style="margin-top:.2rem;">' + escapeHtml(u.status)
+                + (link && link.disabledReason ? ': ' + escapeHtml(link.disabledReason) : '') + '</div>';
         }
 
-        const localAdmins = status.localBreakGlassAdmins;
-        $('#ksSyncStatus').innerHTML = [
-            'Linked users: <strong>' + escapeHtml(status.linkedUsers) + '</strong> · on Keycloak sign-in: <strong>' + escapeHtml(status.usersOnKeycloak) + '</strong> / ' + escapeHtml(status.totalUsers)
-                + (typeof localAdmins === 'number' ? ' · local break-glass admin(s): <strong>' + escapeHtml(localAdmins) + '</strong>' : ''),
-            'Last sync check: ' + fmtDate(status.lastReconcileUtc) + (status.lastReconcileError ? ' ' + chip('error', 'bad') + ' ' + escapeHtml(status.lastReconcileError) : ''),
-            'Last admin events poll: ' + fmtDate(status.lastAdminEventsPollUtc) + (status.lastAdminEventsError ? ' ' + chip('error', 'bad') + ' ' + escapeHtml(status.lastAdminEventsError) : ''),
-            'Last webhook: ' + fmtDate(status.lastWebhookUtc),
-            status.pendingSeerrCleanups ? 'Seerr cleanups waiting for retry: <strong>' + escapeHtml(status.pendingSeerrCleanups) + '</strong>' : '',
-            'Pinned issuer: ' + escapeHtml(status.pinnedIssuer || '—') + (status.pinnedIssuer ? ' <button type="button" class="ks-link-btn" id="ksRepin">Re-pin…</button>' : ''),
-            'Outbound backend: ' + escapeHtml(status.outboundMode)
-        ].filter(Boolean).map(function (l) { return '<div>' + l + '</div>'; }).join('');
-    }
-
-    function providerChip(u) {
-        return u.provider === 'Keycloak' ? chip('Keycloak', 'ok') : u.provider === 'Local' ? chip('Local', 'neutral') : chip(u.provider, 'warn');
-    }
-
-    function statusChip(u) {
-        switch (u.status) {
-            case 'Active': return chip('Active', 'ok');
-            case 'Disabled by Plugin': return chip('Disabled by Plugin', 'warn');
-            case 'Locked by Jellyfin': return chip('Locked by Jellyfin', 'bad');
-            default: return chip(u.status, 'neutral');
-        }
-    }
-
-    function eligibilityChip(u) {
-        if (!u.link) {
-            return '<span class="ks-muted">—</span>';
+        if (link && link.pendingDeleteAfterUtc) {
+            extra += '<div class="ks-small" style="margin-top:.2rem;">' + chip('Deletes ' + new Date(link.pendingDeleteAfterUtc).toLocaleDateString(), 'bad') + '</div>';
         }
 
-        const blockers = (u.link.eligibilityBlockers || []).join('; ');
-        const cls = u.eligibility === 'Media-only' ? 'ok' : u.eligibility === 'Protected' ? 'bad' : 'neutral';
-        const tip = blockers || (u.isAdministrator ? 'Administrators are always protected from outbound Keycloak writes.' : (u.eligibility === 'Media-only' ? 'Eligible for opt-in password sync and Keycloak delete.' : 'Not yet audited; click Sync to check.'));
-        return '<span title="' + escapeHtml(tip) + '">' + chip(u.eligibility, cls) + '</span>';
+        return main + extra;
+    }
+
+    function keycloakAccountCell(u) {
+        const link = u.link;
+        if (!link) {
+            return '<span class="ks-muted">Not linked</span>';
+        }
+
+        const url = keycloakUserConsoleUrl(link.keycloakSub);
+        const nameHtml = url
+            ? '<a class="ks-ext-link" href="' + escapeHtml(url) + '" target="_blank" rel="noopener" title="Open Role Mapping for this user in Keycloak">' + escapeHtml(link.keycloakUsername) + ' ↗</a>'
+            : escapeHtml(link.keycloakUsername);
+        const role = keycloakRoleName();
+        let hint = '';
+        if (link.hasJellyfinRole === false) {
+            hint = '<div class="ks-small" style="margin-top:.15rem;">'
+                + (url
+                    ? '<a class="ks-warn-link" href="' + escapeHtml(url) + '" target="_blank" rel="noopener">Grant ' + escapeHtml(role) + ' in Keycloak ↗</a>'
+                    : '<span class="ks-muted">Grant ' + escapeHtml(role) + ' in Keycloak</span>')
+                + '</div>';
+        }
+
+        return nameHtml + hint;
+    }
+
+    function keycloakSyncCell(u) {
+        const link = u.link;
+        if (!link) {
+            return '<span class="ks-muted">-</span>';
+        }
+
+        if (u.eligibility === 'Media-only' && !u.isAdministrator) {
+            const pwOn = !!link.allowPasswordSyncToKeycloak;
+            const delOn = !!link.allowKeycloakDelete;
+            return '<span title="Dedicated media-only Keycloak account. You can opt in to pushing password changes and deletions to Keycloak.">' + chip('Media-only', 'ok') + '</span>'
+                + '<div class="ks-inline-opts">'
+                + '<label title="Push Jellyfin password changes to Keycloak."><input type="checkbox" class="ks-flag" data-flag="AllowPasswordSyncToKeycloak"' + (pwOn ? ' checked' : '') + ' /> Sync password</label>'
+                + '<label title="Also delete in Keycloak if deleted in Jellyfin."><input type="checkbox" class="ks-flag" data-flag="AllowKeycloakDelete"' + (delOn ? ' checked' : '') + ' /> Delete in KC</label>'
+                + '</div>';
+        }
+
+        if (u.eligibility === 'Protected' || u.isAdministrator) {
+            const blockers = (link.eligibilityBlockers || []).join('; ');
+            const tip = u.isAdministrator
+                ? 'Normal for administrators: Jellyfin verifies sign-in via Keycloak, but cannot change their Keycloak password or delete their Keycloak account.'
+                : 'Normal for multi-app homelab accounts: Jellyfin verifies sign-in via Keycloak, but cannot modify or delete this account in Keycloak' + (blockers ? ' (' + blockers + ').' : '.');
+            return '<span title="' + escapeHtml(tip) + '">' + chip('Sign-in only', 'info') + '</span>';
+        }
+
+        return '<span title="Click Sync to check roles and permissions.">' + chip('Not checked', 'neutral') + '</span>';
     }
 
     function seerrCell(u) {
         if (!u.link) {
-            return '<span class="ks-muted">—</span>';
+            return '<span class="ks-muted">-</span>';
         }
 
         if (u.isAdministrator) {
-            return '<span class="ks-muted" title="Jellyfin administrators are never changed automatically in Seerr.">admin</span>';
+            return '<span class="ks-muted ks-small" title="Administrators are never modified automatically in Seerr.">Manual</span>';
         }
 
         if (u.link.seerrUserId) {
             return chip('#' + u.link.seerrUserId, u.link.seerrRevokedByPlugin ? 'warn' : 'ok');
         }
 
-        return u.link.hasSeerrRole ? chip('pending', 'warn') : '<span class="ks-muted">no role</span>';
-    }
-
-    function toggle(u, flag, label) {
-        if (!u.link) {
-            return '<span class="ks-muted">—</span>';
-        }
-
-        if (u.isAdministrator) {
-            return '<span class="ks-muted" title="Blocked for administrators (manage administrator passwords and accounts directly in Keycloak).">—</span>';
-        }
-
-        // Protected or not-yet-audited accounts can only have a switch turned OFF; the server re-checks
-        // the media-only audit before turning one on.
-        const on = !!u.link[flag.charAt(0).toLowerCase() + flag.slice(1)];
-        const eligible = u.eligibility === 'Media-only';
-        const locked = !eligible && !on;
-        const title = locked
-            ? ' title="Only media-only accounts can turn this on (' + escapeHtml(u.eligibility) + ')."'
-            : ' title="' + (flag === 'AllowPasswordSyncToKeycloak' ? 'Push password changes made inside Jellyfin to Keycloak.' : 'Also delete this user in Keycloak if deleted in Jellyfin.') + '"';
-        return '<label class="ks-small"' + title + '><input type="checkbox" class="ks-flag" data-flag="' + flag + '"' + (on ? ' checked' : '') + (locked ? ' disabled' : '') + ' /> ' + label + '</label>';
+        return u.link.hasSeerrRole
+            ? chip('Pending', 'warn')
+            : '<span class="ks-muted ks-small" title="Grant ' + escapeHtml(seerrRoleName()) + ' in Keycloak to enable Seerr.">Off</span>';
     }
 
     function renderUsers() {
+        const seerrOn = !!(state.config && state.config.EnableSeerrSync);
+        const canCreateKc = !!(state.status && state.status.outboundAvailable);
+        $('#ksSeerrColHead').classList.toggle('ks-hide', !seerrOn);
+
         $('#ksUserRows').innerHTML = state.users.map(function (u) {
             const link = u.link;
             const actions = [];
             if (!link) {
                 if (u.isAdministrator && u.canLinkToKeycloak === false) {
-                    actions.push('<span class="ks-muted ks-small" title="' + escapeHtml(u.cannotLinkReason || 'At least one enabled administrator must stay on local sign-in.') + '">break-glass admin <span class="ks-help" tabindex="0" title="' + escapeHtml(u.cannotLinkReason || 'At least one enabled administrator must stay on local sign-in.') + '">?</span></span>');
+                    const tip = u.cannotLinkReason || 'At least one enabled administrator must stay on local sign-in as a backup.';
+                    actions.push('<span class="ks-muted ks-small" title="' + escapeHtml(tip) + '">Local backup admin <span class="ks-help" tabindex="0" title="' + escapeHtml(tip) + '">?</span></span>');
                 } else {
-                    const tip = u.isAdministrator
-                        ? 'Link this administrator to Keycloak for sign-in. Auto-disable, auto-delete, and outbound Keycloak writes stay blocked; another local admin remains break-glass.'
-                        : 'Link this Jellyfin user to an existing Keycloak account (switches them from their local Jellyfin password to their Keycloak password).';
-                    actions.push('<button type="button" class="ks-link-btn" data-act="link" title="' + escapeHtml(tip) + '">Link…</button>');
+                    actions.push('<button type="button" class="ks-link-btn" data-act="link" title="Link to an existing Keycloak account.">Link</button>');
+                    if (canCreateKc) {
+                        actions.push('<button type="button" class="ks-link-btn" data-act="create-kc" title="Create a new Keycloak account for ' + escapeHtml(u.username) + ' (with ' + escapeHtml(keycloakRoleName()) + ' already assigned) and link it while keeping watch history.">Create in Keycloak</button>');
+                    }
                 }
             } else {
+                actions.push('<button type="button" class="ks-link-btn" data-act="sync" title="Refresh roles and status from Keycloak now.">Sync</button>');
                 if (u.provider === 'Keycloak') {
-                    actions.push('<button type="button" class="ks-link-btn" data-act="to-local" title="Switch back to a local Jellyfin password while keeping the link record.">Use local…</button>');
+                    actions.push('<button type="button" class="ks-link-btn" data-act="to-local" title="Switch back to a local Jellyfin password while keeping the link.">Use local</button>');
                 } else if (u.isAdministrator && u.canLinkToKeycloak === false) {
-                    actions.push('<span class="ks-muted ks-small" title="' + escapeHtml(u.cannotLinkReason || '') + '">break-glass</span>');
+                    actions.push('<span class="ks-muted ks-small" title="' + escapeHtml(u.cannotLinkReason || '') + '">Local backup</span>');
                 } else {
-                    actions.push('<button type="button" class="ks-link-btn" data-act="to-keycloak" title="Switch sign-in back to Keycloak using the existing link.">Use Keycloak</button>');
+                    actions.push('<button type="button" class="ks-link-btn" data-act="to-keycloak" title="Switch sign-in back to Keycloak.">Use Keycloak</button>');
                 }
 
-                actions.push('<button type="button" class="ks-link-btn" data-act="sync" title="Check this user against Keycloak right now (roles, enabled state, eligibility).">Sync</button>');
-                actions.push('<button type="button" class="ks-link-btn danger" data-act="unlink" title="Remove the Keycloak link and switch back to a local Jellyfin password.">Unlink…</button>');
+                actions.push('<button type="button" class="ks-link-btn danger" data-act="unlink" title="Remove the link and switch back to a local Jellyfin password.">Unlink</button>');
             }
 
             return '<tr data-id="' + escapeHtml(u.jellyfinUserId) + '">'
-                + '<td><strong>' + escapeHtml(u.username) + '</strong>' + (u.isAdministrator ? ' ' + chip('admin', 'neutral') : '') + '</td>'
-                + '<td>' + providerChip(u) + '</td>'
-                + '<td>' + statusChip(u) + (link && link.disabledReason && u.status !== 'Active' ? '<div class="ks-small ks-muted">' + escapeHtml(link.disabledReason) + '</div>' : '')
-                + (link && link.pendingDeleteAfterUtc ? '<div class="ks-small">' + chip('delete after ' + new Date(link.pendingDeleteAfterUtc).toLocaleDateString(), 'bad') + '</div>' : '') + '</td>'
-                + '<td>' + (link ? escapeHtml(link.keycloakUsername) + (link.keycloakEnabled === false ? ' ' + chip('disabled in KC', 'warn') : '') + (link.hasJellyfinRole === false ? ' ' + chip('no role', 'warn') : '') : '<span class="ks-muted">not linked</span>') + '</td>'
-                + '<td>' + eligibilityChip(u) + '</td>'
-                + '<td>' + seerrCell(u) + '</td>'
-                + '<td>' + toggle(u, 'AllowPasswordSyncToKeycloak', 'push') + '</td>'
-                + '<td>' + toggle(u, 'AllowKeycloakDelete', 'allow') + '</td>'
-                + '<td class="ks-nowrap">' + actions.join(' ') + '</td>'
+                + '<td class="ks-nowrap"><strong>' + escapeHtml(u.username) + '</strong>' + (u.isAdministrator ? ' ' + chip('admin', 'neutral') : '') + '</td>'
+                + '<td>' + signInCell(u) + '</td>'
+                + '<td>' + keycloakAccountCell(u) + '</td>'
+                + '<td>' + keycloakSyncCell(u) + '</td>'
+                + (seerrOn ? '<td class="ks-nowrap">' + seerrCell(u) + '</td>' : '')
+                + '<td class="ks-right ks-nowrap"><div class="ks-row-actions">' + actions.join('') + '</div></td>'
                 + '</tr>';
-        }).join('') || '<tr><td colspan="9" class="ks-muted">No users.</td></tr>';
+        }).join('') || '<tr><td colspan="' + (seerrOn ? 6 : 5) + '" class="ks-muted">No users found.</td></tr>';
     }
 
     function findUser(id) {
@@ -862,7 +1049,7 @@ export default function (view) {
             toast(r.message);
         }
 
-        await refreshUsersTab();
+        await refreshUsersTab(false);
     }
 
     $('#ksUserRows').addEventListener('change', function (e) {
@@ -876,10 +1063,10 @@ export default function (view) {
         busy(null, async function () {
             await api('POST', 'KeycloakSync/Users/' + id + '/Flags', body);
             toast('Saved.');
-        }).then(refreshUsersTab);
+        }).then(function () { return refreshUsersTab(false); });
     });
 
-    $('#ksUserRows').addEventListener('click', async function (e) {
+    $('#ksUserRows').addEventListener('click', function (e) {
         const button = e.target.closest('[data-act]');
         if (!button) {
             return;
@@ -890,11 +1077,13 @@ export default function (view) {
         const act = button.getAttribute('data-act');
         if (act === 'link') {
             openLinkModal(user);
+        } else if (act === 'create-kc') {
+            openCreateKeycloakForExistingModal(user);
         } else if (act === 'sync') {
             busy(button, async function () {
                 const r = await api('POST', 'KeycloakSync/Users/' + id + '/Sync');
-                toast((r.shadow ? '[shadow] ' : '') + ((r.planned || []).length ? r.planned.map(function (a) { return actionKind(a.kind); }).join(', ') : 'No changes.') + ((r.errors || []).length ? ' Errors: ' + r.errors.join('; ') : ''), (r.errors || []).length > 0);
-                await refreshUsersTab();
+                toast((r.shadow ? '[preview] ' : '') + ((r.planned || []).length ? r.planned.map(function (a) { return actionKind(a.kind); }).join(', ') : 'Up to date.') + ((r.errors || []).length ? ' Errors: ' + r.errors.join('; ') : ''), (r.errors || []).length > 0);
+                await refreshUsersTab(false);
             });
         } else if (act === 'to-keycloak') {
             busy(button, async function () {
@@ -904,8 +1093,8 @@ export default function (view) {
             const unlink = act === 'unlink';
             openModal(
                 unlink ? 'Unlink ' + user.username + '?' : 'Switch ' + user.username + ' to local sign-in?',
-                '<p>The user gets a new random local password; set one in Dashboard › Users afterwards.' + (unlink ? ' The Keycloak link is removed.' : ' The link is kept.') + '</p>',
-                unlink ? 'Unlink' : 'Switch',
+                '<p class="ks-small">The user gets a new random local password; set a password for them in Dashboard &gt; Users afterwards.' + (unlink ? ' The Keycloak link is removed.' : ' The link is kept so you can switch back later.') + '</p>',
+                unlink ? 'Unlink' : 'Switch to local',
                 function () {
                     busy(null, async function () {
                         await showResult(unlink
@@ -918,22 +1107,27 @@ export default function (view) {
         }
     });
 
+    // ------------------------------------------------------------------ modals (Link / Create in KC / Create new)
     function openLinkModal(user) {
+        const canCreateKc = !!(state.status && state.status.outboundAvailable);
         const adminNote = user.isAdministrator
-            ? '<div class="ks-banner info ks-small" style="margin-top:.75rem;"><strong>Administrator note:</strong> this account will sign in with Keycloak while automatic disable/delete and outbound Keycloak writes stay permanently blocked. Another enabled local administrator stays on local sign-in as a break-glass fallback.</div>'
+            ? '<div class="ks-banner info ks-small" style="margin-top:.75rem;"><strong>Administrator note:</strong> this account will sign in with Keycloak while automatic disable, delete, and Keycloak writes stay blocked.</div>'
+            : '';
+        const createFallback = canCreateKc
+            ? '<div class="ks-well" style="margin:.75rem 0 0;padding:.6rem .75rem;"><span class="ks-small">No Keycloak account for <strong>' + escapeHtml(user.username) + '</strong> yet?</span> <button type="button" class="ks-link-btn" id="ksSwitchToCreateKc">Create one in Keycloak &amp; link →</button></div>'
             : '';
         openModal(
-            'Link ' + user.username + ' to a Keycloak account',
-            '<div class="ks-actions"><input type="search" class="ks-text-input" id="ksLinkSearch" placeholder="Search Keycloak users (exact username or email)" value="' + escapeHtml(user.username) + '" style="flex:1;" />'
+            'Link ' + user.username + ' to an existing Keycloak account',
+            '<div class="ks-actions"><input type="search" class="ks-text-input" id="ksLinkSearch" placeholder="Exact Keycloak username or email" value="' + escapeHtml(user.username) + '" style="flex:1;" />'
             + '<button type="button" class="ks-link-btn" id="ksLinkSearchBtn">Search</button></div>'
             + '<div id="ksLinkResults" style="margin-top:.75rem;"></div>'
-            + '<p class="ks-small ks-muted">Linking switches <strong>' + escapeHtml(user.username) + '</strong> from their local Jellyfin password to their <strong>Keycloak password</strong> on every client. Watch history, favorites, and paired devices stay intact; the old local password stops working.</p>'
-            + adminNote,
-            'Link',
+            + '<p class="ks-small ks-muted" style="margin-top:.75rem;">Linking switches <strong>' + escapeHtml(user.username) + '</strong> from their local Jellyfin password to their Keycloak password. Watch history and paired devices stay intact.</p>'
+            + adminNote + createFallback,
+            'Link account',
             async function () {
                 const picked = $('#ksModalBody').querySelector('input[name="ksLinkPick"]:checked');
                 if (!picked) {
-                    toast('Pick a Keycloak account.', true);
+                    toast('Select a Keycloak account (or create one below).', true);
                     return false;
                 }
 
@@ -943,9 +1137,17 @@ export default function (view) {
                 return true;
             });
 
+        const switchBtn = $('#ksSwitchToCreateKc');
+        if (switchBtn) {
+            switchBtn.addEventListener('click', function () {
+                closeModal();
+                openCreateKeycloakForExistingModal(user);
+            });
+        }
+
         async function search() {
             const host = $('#ksLinkResults');
-            host.innerHTML = '<p class="ks-muted">Searching…</p>';
+            host.innerHTML = '<p class="ks-small ks-muted">Searching…</p>';
             try {
                 const r = await api('GET', 'KeycloakSync/Keycloak/Users?search=' + encodeURIComponent($('#ksLinkSearch').value.trim()));
                 if (!Array.isArray(r)) {
@@ -955,13 +1157,13 @@ export default function (view) {
 
                 host.innerHTML = r.length ? r.map(function (k) {
                     const blocked = k.serviceAccount || !!k.linkedTo;
-                    return '<label style="display:block;padding:.25rem 0;' + (blocked ? 'opacity:.5;' : '') + '"><input type="radio" name="ksLinkPick" value="' + escapeHtml(k.id) + '"' + (blocked ? ' disabled' : '') + ' /> '
+                    return '<label style="display:block;padding:.3rem 0;' + (blocked ? 'opacity:.5;' : '') + '"><input type="radio" name="ksLinkPick" value="' + escapeHtml(k.id) + '"' + (blocked ? ' disabled' : '') + ' /> '
                         + '<strong>' + escapeHtml(k.username) + '</strong> ' + escapeHtml(k.email || '')
                         + (k.enabled ? '' : ' ' + chip('disabled', 'warn'))
                         + (k.federated ? ' ' + chip('federated', 'warn') : '')
                         + (k.serviceAccount ? ' ' + chip('service account', 'bad') : '')
                         + (k.linkedTo ? ' ' + chip('already linked', 'neutral') : '') + '</label>';
-                }).join('') : '<p class="ks-muted">No match.</p>';
+                }).join('') : '<p class="ks-small ks-muted">No existing Keycloak user matched that username or email.</p>';
             } catch (err) {
                 host.innerHTML = '<div class="ks-banner crit">' + escapeHtml(await readError(err)) + '</div>';
             }
@@ -977,18 +1179,66 @@ export default function (view) {
         search();
     }
 
+    function openCreateKeycloakForExistingModal(user) {
+        const role = keycloakRoleName();
+        const nonAdminToggles = user.isAdministrator
+            ? '<p class="ks-small ks-muted">Administrator accounts stay sign-in only (password sync and Keycloak delete remain blocked).</p>'
+            : '<label style="display:block;margin-bottom:.3rem;"><input type="checkbox" id="ksEkSeerr" /> Grant Seerr access</label>'
+                + '<label style="display:block;"><input type="checkbox" id="ksEkPwSync" checked /> Allow password changes from Jellyfin to update Keycloak</label>';
+        openModal(
+            'Create Keycloak account for ' + user.username,
+            '<p class="ks-small ks-muted" style="margin-top:0;">Creates a new media-only Keycloak user (with <code>' + escapeHtml(role) + '</code> already granted) and links it to <strong>' + escapeHtml(user.username) + '</strong>. Watch history and paired devices stay intact.</p>'
+            + '<div class="ks-modal-field"><label for="ksEkUser">Keycloak username</label><input type="text" class="ks-text-input" id="ksEkUser" value="' + escapeHtml(user.username) + '" autocomplete="off" /></div>'
+            + '<div class="ks-modal-field"><label for="ksEkEmail">Email</label><input type="email" class="ks-text-input" id="ksEkEmail" placeholder="name@example.com" autocomplete="off" /></div>'
+            + '<div class="ks-field-row"><div class="ks-modal-field"><label for="ksEkFirst">First name</label><input type="text" class="ks-text-input" id="ksEkFirst" /></div><div class="ks-modal-field"><label for="ksEkLast">Last name</label><input type="text" class="ks-text-input" id="ksEkLast" /></div></div>'
+            + '<p class="ks-small ks-muted" style="margin:-.35rem 0 .75rem;">Keycloak 26 requires email, first name, and last name by default for password sign-in.</p>'
+            + '<div class="ks-modal-field"><label for="ksEkPassword">Initial password</label><div class="ks-actions"><input type="text" class="ks-text-input" id="ksEkPassword" style="flex:1;" autocomplete="off" /><button type="button" class="ks-link-btn" id="ksEkGen">Generate</button></div></div>'
+            + nonAdminToggles,
+            'Create & link',
+            async function () {
+                const body = {
+                    Username: $('#ksEkUser').value.trim(),
+                    Email: $('#ksEkEmail').value.trim() || null,
+                    FirstName: $('#ksEkFirst').value.trim() || null,
+                    LastName: $('#ksEkLast').value.trim() || null,
+                    Password: $('#ksEkPassword').value,
+                    GrantSeerr: !user.isAdministrator && !!$('#ksEkSeerr').checked,
+                    AllowPasswordSync: !user.isAdministrator && !!$('#ksEkPwSync').checked
+                };
+                if (!body.Username || !body.Password) {
+                    toast('Keycloak username and initial password are required.', true);
+                    return false;
+                }
+
+                const r = await busy(null, function () { return api('POST', 'KeycloakSync/Users/' + user.jellyfinUserId + '/CreateKeycloak', body); });
+                if (!r) {
+                    return false;
+                }
+
+                if (!r.success) {
+                    toast(r.message, true);
+                    return false;
+                }
+
+                toast(r.message || ('Created Keycloak account for ' + user.username + '.'));
+                await refreshUsersTab(false);
+                return true;
+            });
+        $('#ksEkGen').addEventListener('click', function () { $('#ksEkPassword').value = randomPassword(); });
+    }
+
     $('#ksCreateMedia').addEventListener('click', function () {
         openModal(
-            'Create a media user',
-            '<p class="ks-small ks-muted">Creates the account in Keycloak (managed group, Jellyfin role) and in Jellyfin, then links them. Needs an outbound backend.</p>'
-            + '<p><input type="text" class="ks-text-input" id="ksCmUser" placeholder="Username" autocomplete="off" /></p>'
-            + '<p><input type="email" class="ks-text-input" id="ksCmEmail" placeholder="Email" autocomplete="off" /></p>'
-            + '<p style="display:flex;gap:.5rem;"><input type="text" class="ks-text-input" id="ksCmFirst" placeholder="First name" /><input type="text" class="ks-text-input" id="ksCmLast" placeholder="Last name" /></p>'
-            + '<p class="ks-small ks-muted">Email, first name and last name are optional unless your Keycloak realm requires a complete profile for sign-in (default in Keycloak 26).</p>'
-            + '<p style="display:flex;gap:.5rem;align-items:center;"><input type="text" class="ks-text-input" id="ksCmPassword" placeholder="Initial password" autocomplete="off" /><button type="button" class="ks-link-btn" id="ksCmGen">Generate</button></p>'
-            + '<label style="display:block;"><input type="checkbox" id="ksCmSeerr" /> Grant Seerr access</label>'
-            + '<label style="display:block;"><input type="checkbox" id="ksCmPwSync" /> Allow password changes from Jellyfin to reach Keycloak</label>',
-            'Create',
+            'Create new user (Keycloak + Jellyfin)',
+            '<p class="ks-small ks-muted" style="margin-top:0;">Creates a brand-new media-only account in both Keycloak and Jellyfin and links them immediately.</p>'
+            + '<div class="ks-modal-field"><label for="ksCmUser">Username</label><input type="text" class="ks-text-input" id="ksCmUser" autocomplete="off" /></div>'
+            + '<div class="ks-modal-field"><label for="ksCmEmail">Email</label><input type="email" class="ks-text-input" id="ksCmEmail" placeholder="name@example.com" autocomplete="off" /></div>'
+            + '<div class="ks-field-row"><div class="ks-modal-field"><label for="ksCmFirst">First name</label><input type="text" class="ks-text-input" id="ksCmFirst" /></div><div class="ks-modal-field"><label for="ksCmLast">Last name</label><input type="text" class="ks-text-input" id="ksCmLast" /></div></div>'
+            + '<p class="ks-small ks-muted" style="margin:-.35rem 0 .75rem;">Keycloak 26 requires email, first name, and last name by default for password sign-in.</p>'
+            + '<div class="ks-modal-field"><label for="ksCmPassword">Initial password</label><div class="ks-actions"><input type="text" class="ks-text-input" id="ksCmPassword" style="flex:1;" autocomplete="off" /><button type="button" class="ks-link-btn" id="ksCmGen">Generate</button></div></div>'
+            + '<label style="display:block;margin-bottom:.3rem;"><input type="checkbox" id="ksCmSeerr" /> Grant Seerr access</label>'
+            + '<label style="display:block;"><input type="checkbox" id="ksCmPwSync" checked /> Allow password changes from Jellyfin to update Keycloak</label>',
+            'Create user',
             async function () {
                 const body = {
                     Username: $('#ksCmUser').value.trim(),
@@ -1015,12 +1265,13 @@ export default function (view) {
                 }
 
                 toast('Created ' + body.Username + '.');
-                await refreshUsersTab();
+                await refreshUsersTab(false);
                 return true;
             });
         $('#ksCmGen').addEventListener('click', function () { $('#ksCmPassword').value = randomPassword(); });
     });
 
+    // ------------------------------------------------------------------ users tab buttons
     $('#ksReconcile').addEventListener('click', function (e) {
         busy(e.currentTarget, async function () {
             const r = await api('POST', 'KeycloakSync/Reconcile');
@@ -1067,94 +1318,53 @@ export default function (view) {
         }
     });
 
-    $('#ksRefreshUsers').addEventListener('click', function (e) {
-        busy(e.currentTarget, function () { return refreshUsersTab(false); });
-    });
-
-    // Delegated handlers for buttons rendered inside the banners.
     view.querySelector('[data-panel="users"]').addEventListener('click', async function (e) {
         const target = e.target.closest('button');
         if (!target) {
             return;
         }
 
-        if (target.id === 'ksEnforce') {
-            const phrase = await confirmTyped('Switch to enforce mode?', 'The planned actions above will run, and future changes in Keycloak apply to Jellyfin automatically (subject to the circuit breaker).', 'ENFORCE', 'Enforce');
-            if (phrase) {
-                busy(target, async function () {
-                    const r = await api('POST', 'KeycloakSync/Enforce', { Confirm: phrase });
-                    toast('Enforce mode on. ' + (r && r.applied ? r.applied.length + ' action(s) applied.' : ''));
-                    await loadConfig();
-                    await refreshUsersTab();
-                });
-            }
-        } else if (target.id === 'ksBackToShadow') {
-            busy(target, async function () {
-                await api('POST', 'KeycloakSync/ShadowMode');
-                toast('Preview (shadow) mode on.');
-                await loadConfig();
-                await refreshUsersTab(false);
-            });
+        if (target.id === 'ksEnforce' || target.id === 'ksQuickEnforce') {
+            await triggerEnforce(target);
+        } else if (target.id === 'ksQuickPreview') {
+            await triggerPreviewMode(target);
         } else if (target.id === 'ksApproveBreaker') {
             const planHash = state.haltedPlanHash;
             if (!planHash) {
-                toast('No halted plan to approve.', true);
+                toast('No halted batch to approve.', true);
                 return;
             }
 
-            const phrase = await confirmTyped('Approve the halted plan ' + planHash + '?', 'Each halted user is re-read from Keycloak and re-planned; only actions still planned at the same link revision run, once. The breaker stays armed for later cycles.', 'APPROVE', 'Approve');
+            const phrase = await confirmTyped(
+                'Approve halted batch ' + planHash + '?',
+                '<p class="ks-small">Each halted user is re-checked from Keycloak and only still-valid actions run once.</p>',
+                'APPROVE',
+                'Approve');
             if (phrase) {
                 busy(target, async function () {
                     const r = await api('POST', 'KeycloakSync/CircuitBreaker/Approve', { Confirm: phrase, PlanHash: planHash });
                     const errors = (r && r.errors) || [];
                     toast(errors.length ? errors.join(' ') : 'Approved: ' + ((r && r.applied) || []).length + ' action(s) applied.', errors.length > 0);
-                    await refreshUsersTab();
-                });
-            }
-        } else if (target.id === 'ksRepin') {
-            const phrase = await confirmTyped('Re-pin the issuer?', 'Only after a deliberate move of the Keycloak URL or realm, or to reset an unreadable sync-state.json. The next cycle pins whatever issuer Keycloak reports; every “not found” observation, deletion deadline and the circuit breaker are cleared.', 'APPROVE', 'Re-pin');
-            if (phrase) {
-                busy(target, async function () {
-                    const r = await api('POST', 'KeycloakSync/Issuer/Repin', { Confirm: phrase });
-                    toast((r && r.message) || 'Issuer cleared; it is pinned again on the next cycle.');
-                    await refreshUsersTab();
+                    await refreshUsersTab(false);
                 });
             }
         } else if (target.classList.contains('ks-dismiss')) {
             busy(target, async function () {
                 await api('POST', 'KeycloakSync/Alerts/' + encodeURIComponent(target.getAttribute('data-id')) + '/Dismiss');
-                await refreshUsersTab();
+                await refreshUsersTab(false);
             });
         }
     });
 
-    $('#ksRevertAll').addEventListener('click', async function (e) {
-        const button = e.currentTarget;
-        const phrase = await confirmTyped(
-            'Revert every user to local sign-in?',
-            'Every user on Keycloak sign-in moves back to Jellyfin’s local provider with a new random password. You must then set passwords in Dashboard › Users.',
-            'REVERT ALL',
-            'Revert all');
-        if (!phrase) {
-            return;
-        }
-
-        busy(button, async function () {
-            const r = await api('POST', 'KeycloakSync/RevertAll', { Confirm: phrase });
-            toast('Reverted ' + (r.reverted || []).length + ' user(s).' + ((r.failed || []).length ? ' Failed: ' + r.failed.join(', ') : ''), (r.failed || []).length > 0);
-            await refreshUsersTab();
-        });
-    });
-
-    // ------------------------------------------------------------------ audit
+    // ------------------------------------------------------------------ activity log (lazy)
     async function loadAudit() {
         const filter = $('#ksAuditFilter').value.trim();
         const rows = await api('GET', 'KeycloakSync/Audit?limit=200' + (filter ? '&filter=' + encodeURIComponent(filter) : ''));
         $('#ksAuditRows').innerHTML = (rows || []).map(function (a) {
             const cls = a.severity === 'critical' ? 'bad' : a.severity === 'warning' ? 'warn' : 'neutral';
-            return '<tr><td class="ks-nowrap">' + fmtDate(a.timeUtc) + '</td><td>' + chip(a.severity, cls) + (a.shadow ? ' ' + chip('shadow', 'info') : '') + '</td><td class="ks-nowrap">' + escapeHtml(a.event)
+            return '<tr><td class="ks-nowrap">' + fmtDate(a.timeUtc) + '</td><td>' + chip(a.severity, cls) + (a.shadow ? ' ' + chip('preview', 'info') : '') + '</td><td class="ks-nowrap">' + escapeHtml(a.event)
                 + '</td><td>' + escapeHtml(a.username || '') + '</td><td>' + escapeHtml(a.message) + '</td></tr>';
-        }).join('') || '<tr><td colspan="5" class="ks-muted">No entries.</td></tr>';
+        }).join('') || '<tr><td colspan="5" class="ks-muted">No activity recorded yet.</td></tr>';
     }
 
     let auditTimer = null;
@@ -1165,15 +1375,23 @@ export default function (view) {
     $('#ksAuditRefresh').addEventListener('click', function (e) {
         busy(e.currentTarget, loadAudit);
     });
+    $('#ksAuditDetails').addEventListener('toggle', function () {
+        if ($('#ksAuditDetails').open) {
+            loadAudit().catch(function () { /* ignore */ });
+        }
+    });
 
     // ------------------------------------------------------------------ lifecycle
     view.addEventListener('viewshow', function () {
         busy(null, async function () {
             await loadConfig();
             await loadStatus();
-            let tab = 'setup';
+            let tab = state.status && state.status.configured ? 'users' : 'settings';
             try {
-                tab = sessionStorage.getItem('ks-tab') || (state.status && state.status.configured ? 'users' : 'setup');
+                const saved = sessionStorage.getItem('ks-tab');
+                if (saved === 'users' || saved === 'settings') {
+                    tab = saved;
+                }
             } catch (e) {
                 // ignore
             }

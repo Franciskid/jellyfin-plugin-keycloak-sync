@@ -270,12 +270,32 @@ public class KeycloakSyncAdminController : ControllerBase
         var config = Plugin.Config;
         var state = await _state.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
         var users = _userManager.GetUsers().ToList();
+        var outboundAvailable = false;
+        try
+        {
+            outboundAvailable = (await _router.GetMutatorAsync(cancellationToken).ConfigureAwait(false)).Available;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _ = ex;
+        }
+
+        var publicUrl = HttpHelpers.TrimSlash(config.KeycloakPublicUrl);
+        var realm = (config.Realm ?? string.Empty).Trim();
+        var keycloakAdminUsersBaseUrl = !string.IsNullOrEmpty(publicUrl) && !string.IsNullOrEmpty(realm)
+            ? publicUrl + "/admin/master/console/#/" + Uri.EscapeDataString(realm) + "/users"
+            : null;
+
         return Ok(new
         {
             version = Plugin.PluginVersion,
             configured = !string.IsNullOrWhiteSpace(config.KeycloakPublicUrl) && !string.IsNullOrWhiteSpace(config.Realm),
             shadowMode = config.ShadowMode,
             outboundMode = config.OutboundMode.ToString(),
+            outboundAvailable,
+            jellyfinUserRole = config.JellyfinUserRole,
+            seerrUserRole = config.SeerrUserRole,
+            keycloakAdminUsersBaseUrl,
             secrets = _secrets.GetAllStatus(),
             linkedUsers = _links.All.Count,
             usersOnKeycloak = users.Count(u => IsOurs(u)),
@@ -693,6 +713,25 @@ public class KeycloakSyncAdminController : ControllerBase
     {
         NoStore();
         return Ok(await _provisioning.CreateMediaUserAsync(request, cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>Creates a new media-only Keycloak user for an existing unlinked Jellyfin user and links them (keeps watch history and devices).</summary>
+    /// <param name="id">The existing Jellyfin user id.</param>
+    /// <param name="request">The Keycloak account details.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The outcome.</returns>
+    [HttpPost("Users/{id}/CreateKeycloak")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<ProvisionResult>> CreateKeycloakForExistingUser([FromRoute] Guid id, [FromBody] CreateMediaUserRequest request, CancellationToken cancellationToken)
+    {
+        NoStore();
+        var result = await _provisioning.CreateKeycloakAccountForExistingUserAsync(id, request, cancellationToken).ConfigureAwait(false);
+        if (result.Success && !string.IsNullOrEmpty(result.KeycloakSub))
+        {
+            await _inbound.SyncUsersAsync(new[] { result.KeycloakSub }, "provision-existing", cancellationToken).ConfigureAwait(false);
+        }
+
+        return Ok(result);
     }
 
     /// <summary>Emergency: every Keycloak user back to local sign-in with a random password.</summary>

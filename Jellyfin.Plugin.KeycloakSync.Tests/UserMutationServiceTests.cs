@@ -1,12 +1,15 @@
+using System.Net;
 using Jellyfin.Data;
 using Jellyfin.Data.Queries;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Database.Implementations.Entities.Security;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.KeycloakSync.Auth;
+using Jellyfin.Plugin.KeycloakSync.Configuration;
 using Jellyfin.Plugin.KeycloakSync.Keycloak;
 using Jellyfin.Plugin.KeycloakSync.Lifecycle;
 using Jellyfin.Plugin.KeycloakSync.Models;
+using Jellyfin.Plugin.KeycloakSync.Security;
 using Jellyfin.Plugin.KeycloakSync.Seerr;
 using Jellyfin.Plugin.KeycloakSync.Storage;
 using MediaBrowser.Controller.Devices;
@@ -439,6 +442,182 @@ public sealed class UserMutationServiceTests : IDisposable
         Assert.Equal(revision, link.Revision);
         Assert.False(link.RevertPending);
         Assert.False(link.InboundSuspended);
+    }
+
+    [Fact]
+    public async Task CreateKeycloakAccountForExistingUser_CreatesAndLinksKeepingJellyfinUser_AndRollsBackOnlyKeycloakOnLinkFailure()
+    {
+        _pluginFixture.Configure(c =>
+        {
+            c.KeycloakPublicUrl = "https://auth.example.com";
+            c.Realm = "media";
+            c.OutboundMode = OutboundMutationMode.GuardSpi;
+            c.ManagedGroupName = "jellyfin-managed";
+            c.JellyfinUserRole = "jellyfin-user";
+            c.SeerrUserRole = "seerr-user";
+        });
+
+        var maman = Seed(UserFactory.Create("maman", keycloakProvider: false), OldLocalHash);
+        var papa = Seed(UserFactory.Create("papa", keycloakProvider: false), OldLocalHash);
+        var deletedSubs = new List<string>();
+        var createdCount = 0;
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var path = req.Uri.AbsolutePath;
+            var query = req.Uri.Query;
+            if (path.EndsWith("/.well-known/openid-configuration", StringComparison.Ordinal))
+            {
+                return StubHttpMessageHandler.Json(new
+                {
+                    issuer = "https://auth.example.com/realms/media",
+                    token_endpoint = "https://auth.example.com/realms/media/protocol/openid-connect/token",
+                    jwks_uri = "https://auth.example.com/realms/media/protocol/openid-connect/certs",
+                    end_session_endpoint = "https://auth.example.com/realms/media/protocol/openid-connect/logout"
+                });
+            }
+
+            if (path.EndsWith("/protocol/openid-connect/token", StringComparison.Ordinal))
+            {
+                return StubHttpMessageHandler.Json(new { access_token = "a.b.c", expires_in = 300 });
+            }
+
+            if (path.EndsWith("/media-bridge/health", StringComparison.Ordinal))
+            {
+                return StubHttpMessageHandler.Json(new
+                {
+                    status = "ok",
+                    version = "1.0.0",
+                    realm = "media",
+                    realmId = "realm-uuid-1",
+                    clientId = "jellyfin-bridge",
+                    managedGroup = "jellyfin-managed",
+                    managedGroupExists = true,
+                    allowedGroups = new[] { "/jellyfin-managed" },
+                    allowedRoles = new[] { "jellyfin-user", "seerr-user" },
+                    listenerEnabled = true,
+                    adminEventsEnabled = true,
+                    webhookConfigured = true
+                });
+            }
+
+            if (req.Method == HttpMethod.Get && path.EndsWith("/media-bridge/users", StringComparison.Ordinal))
+            {
+                if (query.Contains("username=taken", StringComparison.OrdinalIgnoreCase))
+                {
+                    return StubHttpMessageHandler.Json(new
+                    {
+                        first = 0,
+                        max = 1,
+                        count = 1,
+                        rawCount = 1,
+                        hasMore = false,
+                        users = new[]
+                        {
+                            new
+                            {
+                                sub = "sub-taken",
+                                username = "taken",
+                                enabled = true,
+                                emailVerified = false,
+                                federated = false,
+                                requiredActions = Array.Empty<string>(),
+                                inManagedGroup = true,
+                                eligibleForJellyfinMutation = true,
+                                groups = new[] { "/jellyfin-managed" },
+                                effectiveRealmRoles = new[] { "jellyfin-user" },
+                                effectiveClientRoles = Array.Empty<string>(),
+                                refusalReasons = Array.Empty<string>()
+                            }
+                        }
+                    });
+                }
+
+                return StubHttpMessageHandler.Json(new { first = 0, max = 1, count = 0, rawCount = 0, hasMore = false, users = Array.Empty<object>() });
+            }
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/media-bridge/users", StringComparison.Ordinal))
+            {
+                createdCount++;
+                var sub = "sub-created-" + createdCount;
+                var username = createdCount == 1 ? "maman" : "papa";
+                var msg = StubHttpMessageHandler.Json(new
+                {
+                    sub,
+                    username,
+                    enabled = true,
+                    emailVerified = false,
+                    federated = false,
+                    requiredActions = Array.Empty<string>(),
+                    inManagedGroup = true,
+                    eligibleForJellyfinMutation = true,
+                    passwordSetup = "password_set",
+                    groups = new[] { "/jellyfin-managed" },
+                    effectiveRealmRoles = new[] { "jellyfin-user" },
+                    effectiveClientRoles = Array.Empty<string>(),
+                    refusalReasons = Array.Empty<string>()
+                }, HttpStatusCode.Created);
+                msg.Headers.Location = new Uri("https://auth.example.com/realms/media/media-bridge/users/" + sub);
+                return msg;
+            }
+
+            if (req.Method == HttpMethod.Delete && path.Contains("/media-bridge/users/", StringComparison.Ordinal))
+            {
+                deletedSubs.Add(path.Split('/').Last());
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var factory = new SingleClientFactory(handler);
+        var secrets = new SecretStore(_paths, NullLogger<SecretStore>.Instance, n => n == "JELLYFIN_KEYCLOAK_BRIDGE_SECRET" ? "sec" : null);
+        var discovery = new OidcDiscoveryService(factory, _time, NullLogger<OidcDiscoveryService>.Instance);
+        var tokens = new KeycloakTokenService(factory, discovery, secrets, _time, NullLogger<KeycloakTokenService>.Instance);
+        var standard = new StandardKeycloakAdminClient(factory, discovery, tokens, _time, NullLogger<StandardKeycloakAdminClient>.Instance);
+        var guardClient = new GuardSpiKeycloakAdminClient(factory, discovery, tokens, _time, NullLogger<GuardSpiKeycloakAdminClient>.Instance);
+        var router = new KeycloakClientRouter(standard, guardClient, tokens, _time, NullLogger<KeycloakClientRouter>.Instance);
+        var evaluator = new MutationGuardEvaluator(router, _time, NullLogger<MutationGuardEvaluator>.Instance);
+        var mutations = Build();
+        var seerr = new SeerrSyncClient(factory, secrets, NullLogger<SeerrSyncClient>.Instance);
+        var provisioning = new MediaUserProvisioningService(_users.Object, router, evaluator, mutations, _links, seerr, new SyncSuppressionRegistry(_time), _audit, _paths, NullLogger<MediaUserProvisioningService>.Instance);
+
+        // 1. Existing Keycloak username refused before POST.
+        var dup = await provisioning.CreateKeycloakAccountForExistingUserAsync(maman.Id, new CreateMediaUserRequest { Username = "taken", Password = "StrongPassword123!" }, CancellationToken.None);
+        Assert.False(dup.Success);
+        Assert.Contains("already exists", dup.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, createdCount);
+
+        // 2. Happy path: creates Keycloak account and links existing Jellyfin user 'maman'.
+        var ok = await provisioning.CreateKeycloakAccountForExistingUserAsync(
+            maman.Id,
+            new CreateMediaUserRequest { Username = "maman", Email = "maman@example.com", FirstName = "Maman", LastName = "Family", Password = "StrongPassword123!", AllowPasswordSync = true },
+            CancellationToken.None);
+        Assert.True(ok.Success, ok.Message);
+        Assert.Equal(maman.Id, ok.JellyfinUserId);
+        Assert.Equal("sub-created-1", ok.KeycloakSub);
+        Assert.Equal(KeycloakAuthenticationProvider.ProviderId, _db[maman.Id].AuthenticationProviderId);
+        var link = _links.GetByJellyfinUserId(maman.Id)!;
+        Assert.True(link.HasJellyfinRole);
+        Assert.True(link.MediaOnly);
+        Assert.True(link.AllowPasswordSyncToKeycloak);
+        _users.Verify(u => u.CreateUserAsync(It.IsAny<string>()), Times.Never);
+        _users.Verify(u => u.DeleteUserAsync(It.IsAny<Guid>()), Times.Never);
+
+        // 3. Already linked -> refused without calling Keycloak.
+        var alreadyLinked = await provisioning.CreateKeycloakAccountForExistingUserAsync(maman.Id, new CreateMediaUserRequest { Username = "maman2", Password = "StrongPassword123!" }, CancellationToken.None);
+        Assert.False(alreadyLinked.Success);
+        Assert.Equal(1, createdCount);
+
+        // 4. Link failure (corrupt PIN file) -> rolls back ONLY the new Keycloak user; never deletes or changes existing Jellyfin user 'papa'.
+        await File.WriteAllTextAsync(Path.Combine(_programData, "passwordreset-corrupt.json"), "not json");
+        var rolledBack = await provisioning.CreateKeycloakAccountForExistingUserAsync(papa.Id, new CreateMediaUserRequest { Username = "papa", Password = "StrongPassword123!" }, CancellationToken.None);
+        Assert.False(rolledBack.Success);
+        Assert.Contains("rolled back", rolledBack.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("sub-created-2", deletedSubs);
+        Assert.Equal(UserMutationService.DefaultAuthenticationProviderId, _db[papa.Id].AuthenticationProviderId);
+        Assert.Null(_links.GetByJellyfinUserId(papa.Id));
+        _users.Verify(u => u.DeleteUserAsync(It.IsAny<Guid>()), Times.Never);
     }
 
     public void Dispose()
