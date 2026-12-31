@@ -1,10 +1,17 @@
-# Keycloak Sync for Jellyfin
+# Keycloak Sync for Jellyfin: Keycloak authentication for TV, mobile, and web clients
 
-Use your Keycloak accounts to sign in to Jellyfin on every client: Fire TV, Swiftfin, Streamyfin, Kodi, Seerr, and the web client. People enter their normal username and password, without Quick Connect workarounds and without running a separate LDAP server.
+Keycloak Sync is a Jellyfin authentication plugin that lets users sign in with their Keycloak
+username and password on every client: Fire TV, Android TV, Swiftfin, Streamyfin, Infuse, Kodi,
+Seerr (formerly Jellyseerr/Overseerr), and Jellyfin Web. Clients connect directly without Quick
+Connect workarounds and without running a separate LDAP server such as LLDAP or OpenLDAP.
 
-When you disable an account or remove its access in Keycloak, Jellyfin disables that profile (keeping watch history) and revokes Seerr access. With the optional Guard SPI installed on Keycloak, you can also migrate existing local Jellyfin users into Keycloak in bulk while keeping their exact current passwords, grant media roles in one click, and turn on per-user Jellyfin-to-Keycloak password sync for dedicated media accounts.
+When you disable an account or remove its `jellyfin-user` role in Keycloak, the plugin disables
+the Jellyfin profile (keeping watch history and paired devices) and revokes Seerr access. With the
+optional `keycloak-media-bridge.jar` Guard SPI installed on Keycloak, you can also migrate existing
+local Jellyfin users into Keycloak in bulk while keeping their PBKDF2 passwords, grant media roles
+from Jellyfin, and turn on per-user Jellyfin-to-Keycloak password sync for dedicated media accounts.
 
-`Jellyfin 12.0+` · `Keycloak 24-26+` · `no LDAP server` · `single DLL` · `preview mode by default` · `optional Seerr sync`
+`Jellyfin 12.0+` · `Keycloak 24-26+` · `no LDAP server` · `TV & mobile sign-in` · `PBKDF2 password migration` · `optional Seerr sync`
 
 ## Why this plugin exists
 
@@ -96,6 +103,12 @@ Run the test suite and deterministic Release build:
 ```sh
 ./build.sh --test
 ```
+
+## Other Jellyfin plugins
+
+- [ShareLinks for Jellyfin](https://github.com/Franciskid/jellyfin-plugin-sharelinks): temporary expiring guest share links and SyncPlay watch parties for any item in your Jellyfin library, with server-enforced confinement.
+- [AI Search for Jellyfin](https://github.com/Franciskid/jellyfin-plugin-ai-search): natural-language and semantic library search with a local vector index for Ollama and OpenAI-compatible APIs.
+- [Editor's Choice fork for Jellyfin](https://github.com/Franciskid/jellyfin-editors-choice-plugin): Netflix-style featured home banner slider for Jellyfin 12.1+ with ordered image loading and optional hero poster mode.
 
 ## License
 
